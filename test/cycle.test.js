@@ -73,3 +73,19 @@ test('CSV export of one cycle holds only its dates and labels them with the cycl
   assert.match(text, /EXPENSE,2026-11,2026-12-02,in nov/);
   assert.doesNotMatch(text, /in dec/);
 });
+
+test('balance: income - bills - savings, Peoples kept aside, the rest is the Commercial account', async () => {
+  const a = await seeded({ today: '2026-12-02', cycleDay: 25 });
+  await a.d.updatePot(a.peoples.id, { name: 'Peoples', defaultBudget: 60000 });
+  await a.d.updatePot(a.commercial.id, { name: 'Commercial', defaultBudget: 0 });
+  for (const t of await a.d.templates()) await a.d.deleteTemplate(t.id);
+  await a.d.createTemplate({ name: 'Rent', defaultAmount: 84000 });
+  await a.d.createIncome({ date: '2026-11-25', type: 'SALARY', amount: 259000 });
+  await a.d.createSaving({ month: '2026-11', amount: 15000 });
+  await a.d.createExpense({ date: '2026-12-02', description: 'lunch', amount: 200, potId: a.commercial.id, categoryId: a.transport.id });
+  const r = (await a.reports.month('2026-11')).accounts;
+  assert.equal(r.afterBills, 175000);
+  assert.equal(r.afterSavings, 160000);
+  assert.equal(r.others[0].left, 60000);
+  assert.deepEqual([r.commercial.available, r.commercial.left], [100000, 99800]);
+});
