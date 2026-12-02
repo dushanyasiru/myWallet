@@ -1,0 +1,9 @@
+target/
+data/
+application-secret.properties
+.idea/
+.vscode/
+*.iml
+*.json.key
+service-account*.json
+*.log

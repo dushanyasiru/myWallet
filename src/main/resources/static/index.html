@@ -1,0 +1,1509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f766e">
+<title>Wallet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+<div id="root"><div class="splash">Loading Wallet…</div></div>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js" crossorigin></script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useContext, createContext, useCallback } = React;
+
+/* ============================== helpers ============================== */
+const KEY_STORE = 'wallet.accessKey';
+
+async function api(path, { method = 'GET', body, form } = {}) {
+  const headers = {};
+  const key = localStorage.getItem(KEY_STORE);
+  if (key) headers['X-Access-Key'] = key;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch('/api' + path, {
+    method, headers, body: form ? form : body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401) {
+    window.dispatchEvent(new Event('wallet-auth'));
+    throw new Error('Access key required');
+  }
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+  if (!res.ok) throw new Error((data && data.error) || 'Request failed (' + res.status + ')');
+  return data;
+}
+
+async function download(path, filename) {
+  const headers = {};
+  const key = localStorage.getItem(KEY_STORE);
+  if (key) headers['X-Access-Key'] = key;
+  const res = await fetch('/api' + path, { headers });
+  if (!res.ok) throw new Error('Export failed');
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const rs = (v) => {
+  const n = Number(v || 0);
+  const s = Math.abs(n).toLocaleString('en-US', {
+    minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 });
+  return (n < 0 ? '-' : '') + 'Rs ' + s;
+};
+const pad = (n) => String(n).padStart(2, '0');
+const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+const thisMonth = () => todayStr().slice(0, 7);
+const shiftMonth = (ym, d) => { const [y, m] = ym.split('-').map(Number); const dt = new Date(y, m - 1 + d, 1); return dt.getFullYear() + '-' + pad(dt.getMonth() + 1); };
+const monthLabel = (ym) => { const [y, m] = ym.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }); };
+const shortMonth = (ym) => new Date(Number(ym.slice(0, 4)), Number(ym.slice(5)) - 1, 1).toLocaleDateString('en-GB', { month: 'short' });
+const dayLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+const defaultDateFor = (ym) => (ym === thisMonth() ? todayStr() : ym + '-01');
+
+const ToastCtx = createContext(() => {});
+const useToast = () => useContext(ToastCtx);
+
+function useLoad(fn, deps) {
+  const [state, setState] = useState({ data: null, error: null, loading: true });
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setState((s) => ({ ...s, loading: true }));
+    fn().then((data) => live && setState({ data, error: null, loading: false }))
+        .catch((e) => live && setState({ data: null, error: e.message, loading: false }));
+    return () => { live = false; };
+  }, [...deps, tick]);
+  return [state, () => setTick((t) => t + 1)];
+}
+
+/* ============================== small components ============================== */
+function Modal({ title, onClose, children }) {
+  return (
+    <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && onClose && onClose()}>
+      <div className="modal">
+        <div className="row between" style={{ marginBottom: 12 }}>
+          <h3>{title}</h3>
+          {onClose && <button className="link" onClick={onClose}>Close</button>}
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function MonthPicker({ ym, setYm }) {
+  return (
+    <div className="monthpick">
+      <button aria-label="Previous month" onClick={() => setYm(shiftMonth(ym, -1))}>‹</button>
+      <div className="monthlabel">
+        <b>{monthLabel(ym)}</b>
+        {ym === thisMonth() ? <small>This month</small> : <button className="link" onClick={() => setYm(thisMonth())}>Back to this month</button>}
+      </div>
+      <button aria-label="Next month" onClick={() => setYm(shiftMonth(ym, 1))}>›</button>
+    </div>
+  );
+}
+
+function Status({ state }) {
+  if (state.loading && !state.data) return <div className="empty">Loading…</div>;
+  if (state.error) return <div className="empty neg">{state.error}</div>;
+  return null;
+}
+
+function Progress({ spent, budget }) {
+  const over = Number(spent) > Number(budget);
+  const pct = Number(budget) > 0 ? Math.min(100, (Number(spent) / Number(budget)) * 100) : (Number(spent) > 0 ? 100 : 0);
+  return <div className={'bar' + (over ? ' over' : '')}><i style={{ width: pct + '%' }} /></div>;
+}
+
+/* ---------- hand-drawn SVG charts ---------- */
+function HBarChart({ items, color = 'var(--c-spend)' }) {
+  // items: [{label, value, color?}]
+  const W = 360, rowH = 28, labelW = 118, valW = 78, h = items.length * rowH + 4;
+  const max = Math.max(1, ...items.map((i) => Number(i.value)));
+  const barW = W - labelW - valW;
+  return (
+    <svg viewBox={`0 0 ${W} ${h}`} width="100%" role="img" aria-label="Bar chart">
+      {items.map((it, i) => {
+        const y = i * rowH + 2;
+        const w = Math.max(Number(it.value) > 0 ? 2 : 0, (Number(it.value) / max) * barW);
+        return (
+          <g key={i}>
+            <text x="0" y={y + 17} fontSize="12">{it.label.length > 17 ? it.label.slice(0, 16) + '…' : it.label}</text>
+            <rect x={labelW} y={y + 4} width={w} height="16" rx="4" fill={it.color || color} />
+            <text x={labelW + w + 6} y={y + 17} fontSize="11.5" className="muted-t">{rs(it.value)}</text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function YearChart({ months }) {
+  const W = 360, H = 190, padL = 6, padB = 22, padT = 8;
+  const series = [['income', 'var(--c-income)'], ['bills', 'var(--c-bills)'], ['spending', 'var(--c-spend)'], ['savings', 'var(--c-save)']];
+  const max = Math.max(1, ...months.flatMap((m) => series.map(([k]) => Number(m[k]))));
+  const gw = (W - padL) / 12, bw = (gw - 6) / 4, ch = H - padB - padT;
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Year chart">
+      <line x1={padL} x2={W} y1={H - padB} y2={H - padB} stroke="var(--line)" />
+      {months.map((m, i) => (
+        <g key={m.ym}>
+          {series.map(([k, c], j) => {
+            const hh = (Number(m[k]) / max) * ch;
+            return <rect key={k} x={padL + i * gw + 3 + j * bw} y={H - padB - hh} width={Math.max(1, bw - 1)} height={hh} rx="1.5" fill={c} />;
+          })}
+          <text x={padL + i * gw + gw / 2} y={H - 7} fontSize="9.5" textAnchor="middle" className="muted-t">{shortMonth(m.ym)}</text>
+          {m.overBudget && <circle cx={padL + i * gw + gw / 2} cy={padT + 2} r="3.5" fill="var(--danger)" />}
+        </g>
+      ))}
+      <text x={W} y={padT + 3} fontSize="9" textAnchor="end" className="muted-t">max {rs(max)}</text>
+    </svg>
+  );
+}
+
+const Legend = ({ items }) => (
+  <div className="legend">{items.map(([c, l]) => <span key={l}><i style={{ background: c }} />{l}</span>)}</div>
+);
+
+/* ============================== expense form (add + edit) ============================== */
+const dayStr = (off) => { const d = new Date(); d.setDate(d.getDate() + off); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+
+/* Fast path: amount -> tap a category -> Save. Everything else is optional. */
+function ExpenseForm({ meta, initial, onSaved, onCancel }) {
+  const toast = useToast();
+  const pots = meta.pots.filter((p) => p.active || (initial && p.id === initial.potId));
+  const cats = meta.cats.filter((c) => c.active || (initial && c.id === initial.categoryId));
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : '');
+  const [desc, setDesc] = useState(initial ? initial.description : '');
+  const [date, setDate] = useState(initial ? initial.date : dayStr(0));
+  const [pickDate, setPickDate] = useState(false);
+  const [potId, setPotId] = useState(initial ? initial.potId : Number(localStorage.getItem('wallet.lastPot')) || (pots[0] && pots[0].id));
+  const [catId, setCatId] = useState(initial ? initial.categoryId : null);
+  const [suggested, setSuggested] = useState(null);
+  const [recent, setRecent] = useState([]);
+  const [saves, setSaves] = useState(0);
+  const touched = useRef(!!initial);
+  const [busy, setBusy] = useState(false);
+  const amtRef = useRef(null);
+
+  useEffect(() => { if (!initial && amtRef.current) amtRef.current.focus(); }, []);
+
+  // "repeat a recent one": last few distinct descriptions
+  useEffect(() => {
+    if (initial) return;
+    api('/expenses?recent=40').then((list) => {
+      const seen = new Set(); const out = [];
+      for (const e of list) { const k = e.description.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(e); } if (out.length >= 5) break; }
+      setRecent(out);
+    }).catch(() => {});
+  }, [saves]);
+
+  useEffect(() => {
+    if (touched.current || desc.trim().length < 3) { setSuggested(null); return; }
+    const t = setTimeout(() => {
+      api('/expenses/suggest?q=' + encodeURIComponent(desc)).then((s) => {
+        if (s && !touched.current) { setCatId(s.categoryId); setSuggested(s.categoryId); } else setSuggested(null);
+      }).catch(() => {});
+    }, 300);
+    return () => clearTimeout(t);
+  }, [desc]);
+
+  function repeat(e) {
+    setDesc(e.description); setCatId(e.categoryId); setPotId(e.potId); setAmount(String(e.amount));
+    touched.current = true; setSuggested(null);
+    if (amtRef.current) { amtRef.current.focus(); amtRef.current.select(); }
+  }
+
+  async function save() {
+    const n = Number(amount);
+    if (!amount || isNaN(n) || n <= 0) { toast('Enter an amount', true); if (amtRef.current) amtRef.current.focus(); return; }
+    if (!potId) return toast('Pick a pot', true);
+    let cid = catId;
+    if (!cid) { const other = cats.find((c) => c.name.toLowerCase() === 'other'); cid = other ? other.id : cats[0] && cats[0].id; }
+    if (!cid) return toast('Pick a category', true);
+    const catName = (cats.find((c) => c.id === cid) || {}).name || 'Expense';
+    setBusy(true);
+    try {
+      const body = { date, description: desc.trim() || catName, amount: n, potId, categoryId: cid };
+      if (initial) await api('/expenses/' + initial.id, { method: 'PUT', body });
+      else await api('/expenses', { method: 'POST', body });
+      localStorage.setItem('wallet.lastPot', String(potId));
+      toast(initial ? 'Updated' : '✓ Saved ' + rs(n) + ' · ' + catName);
+      if (!initial) {
+        setAmount(''); setDesc(''); setCatId(null); setSuggested(null); touched.current = false;
+        setDate(dayStr(0)); setPickDate(false); setSaves((s) => s + 1);
+        if (amtRef.current) amtRef.current.focus();
+      }
+      onSaved && onSaved();
+    } catch (e) { toast(e.message, true); } finally { setBusy(false); }
+  }
+
+  const valid = Number(amount) > 0;
+  return (
+    <div className="stack">
+      <div className="amountbox">
+        <span>Rs</span>
+        <input ref={amtRef} className="amount-input" type="number" inputMode="decimal" min="0" step="0.01" placeholder="0" value={amount}
+          onChange={(e) => setAmount(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && save()} />
+      </div>
+
+      {!initial && recent.length > 0 && (
+        <div className="scrollrow">
+          {recent.map((e) => <button key={e.id} className="chip" onClick={() => repeat(e)}>↻ {e.description} <b className="num">{rs(e.amount)}</b></button>)}
+        </div>
+      )}
+
+      <input type="text" placeholder="What was it? (optional)" value={desc} onChange={(e) => setDesc(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && save()} />
+
+      <div className="cats">
+        {cats.map((c) => (
+          <button key={c.id} className={'cat' + (catId === c.id ? ' on' : '')}
+            onClick={() => { touched.current = true; setCatId(c.id); setSuggested(null); }}>
+            <span className="e">{catIcon(c.name)}</span>{c.name}{suggested === c.id && catId === c.id && <i className="sug">suggested</i>}
+          </button>
+        ))}
+      </div>
+
+      {pots.length > 1 && (
+        <div>
+          <div className="small muted" style={{ marginBottom: 6 }}>Pot</div>
+          <div className="seg">{pots.map((p) => <button key={p.id} className={potId === p.id ? 'on' : ''} onClick={() => setPotId(p.id)}>{p.name}</button>)}</div>
+        </div>
+      )}
+
+      <div className="chips">
+        <button className={'chip' + (date === dayStr(0) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(0)); setPickDate(false); }}>Today</button>
+        <button className={'chip' + (date === dayStr(-1) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(-1)); setPickDate(false); }}>Yesterday</button>
+        <button className={'chip' + (pickDate || (date !== dayStr(0) && date !== dayStr(-1)) ? ' on' : '')} onClick={() => setPickDate(true)}>
+          {date !== dayStr(0) && date !== dayStr(-1) ? dayLabel(date) : 'Other date'}</button>
+      </div>
+      {(pickDate || (date !== dayStr(0) && date !== dayStr(-1))) && <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />}
+
+      <div className="savebar row">
+        {onCancel && <button className="btn ghost" onClick={onCancel}>Cancel</button>}
+        <button className="btn big grow" disabled={busy || !valid} onClick={save}>
+          {initial ? 'Save changes' : valid ? 'Save ' + rs(Number(amount)) : 'Enter an amount'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ============================== screens ============================== */
+/* ---------- shared bits for the three entry screens ---------- */
+const CAT_ICONS = [['transport', '🚗'], ['grocer', '🛒'], ['baby', '🍼'], ['eating', '🍔'], ['family', '🎁'], ['health', '💊'],
+  ['home', '🏠'], ['pet', '🐾'], ['personal', '👕'], ['outing', '🎬'], ['business', '📣']];
+const catIcon = (name) => { const n = (name || '').toLowerCase(); const f = CAT_ICONS.find(([k]) => n.includes(k)); return f ? f[1] : '🧾'; };
+
+function Summary({ tone, label, total, subs }) {
+  return (
+    <div className={'summary ' + tone}>
+      <div className="label">{label}</div>
+      <div className="total num">{total}</div>
+      {subs && <div className="subs">{subs.map(([l, v]) => <div key={l}><span>{l}</span><b className="num">{v}</b></div>)}</div>}
+    </div>
+  );
+}
+
+function Empty({ icon, text }) {
+  return <div className="empty"><div style={{ fontSize: 30, marginBottom: 6 }}>{icon}</div>{text}</div>;
+}
+
+/* ============================== EXPENSES ============================== */
+function ExpensesScreen({ meta, ym, setYm }) {
+  const toast = useToast();
+  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const [list, reloadList] = useLoad(() => api('/expenses?ym=' + ym), [ym]);
+  const [editing, setEditing] = useState(null);
+  const [potFilter, setPotFilter] = useState(null);
+  const refresh = () => { reloadRep(); reloadList(); };
+  const r = rep.data;
+
+  async function del(e) {
+    try {
+      await api('/expenses/' + e.id, { method: 'DELETE' });
+      refresh();
+      toast('Deleted ' + e.description, false, { label: 'Undo', fn: async () => {
+        try { await api('/expenses', { method: 'POST', body: { date: e.date, description: e.description, amount: e.amount, potId: e.potId, categoryId: e.categoryId } }); refresh(); }
+        catch (x) { toast(x.message, true); }
+      } });
+    } catch (x) { toast(x.message, true); }
+  }
+  const items = (list.data || []).filter((e) => !potFilter || e.potId === potFilter).slice().reverse();
+  const groups = [];
+  items.forEach((e) => { const g = groups[groups.length - 1]; if (g && g.date === e.date) g.items.push(e); else groups.push({ date: e.date, items: [e] }); });
+
+  return (
+    <div className="screen">
+      <MonthPicker ym={ym} setYm={setYm} />
+      {r && <Summary tone="blue" label={'Spent in ' + monthLabel(ym)} total={rs(r.spending)} subs={[['Budget', rs(r.budgetTotal)], ['Entries', String((list.data || []).length)]]} />}
+      {r && r.pots.length > 0 && (
+        <div className="potstrip">
+          {r.pots.map((p) => (
+            <div className="potmini" key={p.potId}>
+              <div className="small muted">{p.name}</div>
+              <b className="num">{rs(p.spent)}</b>
+              <Progress spent={p.spent} budget={p.budget} />
+              <div className={'small ' + (p.over ? 'neg' : 'muted')}>{p.over ? 'over ' + rs(-Number(p.remaining)) : rs(p.remaining) + ' left'}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="card"><h2>Add expense</h2><ExpenseForm meta={meta} onSaved={refresh} /></div>
+      <div className="card">
+        <div className="row between" style={{ marginBottom: 10 }}>
+          <h2 style={{ margin: 0 }}>Expenses</h2>
+        </div>
+        <div className="chips" style={{ marginBottom: 8 }}>
+          <button className={'chip' + (potFilter === null ? ' on' : '')} onClick={() => setPotFilter(null)}>All</button>
+          {meta.pots.filter((p) => p.active).map((p) => <button key={p.id} className={'chip' + (potFilter === p.id ? ' on' : '')} onClick={() => setPotFilter(p.id)}>{p.name}</button>)}
+        </div>
+        <Status state={list} />
+        {list.data && items.length === 0 && <Empty icon="🧾" text="No expenses here yet" />}
+        {groups.map((g) => (
+          <div key={g.date}>
+            <div className="daylabel">{new Date(g.date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}</div>
+            <div className="list">
+              {g.items.map((e) => (
+                <div className="item" key={e.id}>
+                  <div className="ava">{catIcon(e.categoryName)}</div>
+                  <div className="grow">
+                    <div style={{ fontWeight: 600 }}>{e.description}</div>
+                    <div className="small muted">{e.potName} · {e.categoryName}</div>
+                  </div>
+                  <div className="amt num">{rs(e.amount)}</div>
+                  <button className="link" onClick={() => setEditing(e)}>Edit</button>
+                  <button className="link neg" onClick={() => del(e)}>✕</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      {editing && (
+        <Modal title="Edit expense" onClose={() => setEditing(null)}>
+          <ExpenseForm meta={meta} initial={editing} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); refresh(); }} />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+/* ============================== INCOME ============================== */
+function IncomeForm({ ym, initial, onSaved, onCancel }) {
+  const toast = useToast();
+  const [type, setType] = useState(initial ? initial.type : 'SALARY');
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : '');
+  const [source, setSource] = useState(initial ? initial.source || '' : '');
+  const [date, setDate] = useState(initial ? initial.date : defaultDateFor(ym));
+  const [pickDate, setPickDate] = useState(false);
+  const [note, setNote] = useState(initial ? initial.note || '' : '');
+  const [busy, setBusy] = useState(false);
+  const sources = type === 'SALARY' ? ['Salary'] : ['Bonus', 'Freelance', 'Gift', 'Refund', 'Other'];
+  const custom = date !== dayStr(0) && date !== dayStr(-1);
+
+  async function save() {
+    const n = Number(amount);
+    if (!amount || isNaN(n) || n <= 0) return toast('Enter an amount', true);
+    setBusy(true);
+    try {
+      const body = { date, type, source, amount: n, note };
+      if (initial) await api('/income/' + initial.id, { method: 'PUT', body });
+      else await api('/income', { method: 'POST', body });
+      toast(initial ? 'Updated' : '✓ Income added ' + rs(n));
+      if (!initial) { setAmount(''); setSource(''); setNote(''); }
+      onSaved && onSaved();
+    } catch (e) { toast(e.message, true); } finally { setBusy(false); }
+  }
+  return (
+    <div className="stack">
+      <div className="seg">
+        <button className={type === 'SALARY' ? 'on' : ''} onClick={() => { setType('SALARY'); setSource(''); }}>Salary</button>
+        <button className={type === 'OTHER' ? 'on' : ''} onClick={() => { setType('OTHER'); setSource(''); }}>Other income</button>
+      </div>
+      <div className="amountbox">
+        <span>Rs</span>
+        <input className="amount-input" type="number" inputMode="decimal" min="0" step="0.01" placeholder="0" value={amount}
+          onChange={(e) => setAmount(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && save()} />
+      </div>
+      <div>
+        <div className="small muted" style={{ marginBottom: 6 }}>From</div>
+        <div className="chips">
+          {sources.map((s) => <button key={s} className={'chip' + (source === s ? ' on' : '')} onClick={() => setSource(source === s ? '' : s)}>{s}</button>)}
+        </div>
+      </div>
+      <input type="text" placeholder="Or type another source / note (optional)" value={sources.includes(source) ? note : source || note}
+        onChange={(e) => (sources.includes(source) ? setNote(e.target.value) : setSource(e.target.value))} />
+      <div className="chips">
+        <button className={'chip' + (date === dayStr(0) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(0)); setPickDate(false); }}>Today</button>
+        <button className={'chip' + (date === dayStr(-1) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(-1)); setPickDate(false); }}>Yesterday</button>
+        <button className={'chip' + (pickDate || custom ? ' on' : '')} onClick={() => setPickDate(true)}>{custom ? dayLabel(date) : 'Other date'}</button>
+      </div>
+      {(pickDate || custom) && <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />}
+      <div className="savebar row">
+        {onCancel && <button className="btn ghost" onClick={onCancel}>Cancel</button>}
+        <button className="btn big grow" disabled={busy || !(Number(amount) > 0)} onClick={save}>
+          {initial ? 'Save changes' : Number(amount) > 0 ? 'Add ' + rs(Number(amount)) : 'Enter an amount'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function IncomeScreen({ ym, setYm }) {
+  const toast = useToast();
+  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const [list, reloadList] = useLoad(() => api('/income?ym=' + ym), [ym]);
+  const [editing, setEditing] = useState(null);
+  const refresh = () => { reloadRep(); reloadList(); };
+  const r = rep.data;
+  async function del(i) {
+    try {
+      await api('/income/' + i.id, { method: 'DELETE' });
+      refresh();
+      toast('Deleted ' + i.source, false, { label: 'Undo', fn: async () => {
+        try { await api('/income', { method: 'POST', body: { date: i.date, type: i.type, source: i.source, amount: i.amount, note: i.note } }); refresh(); }
+        catch (x) { toast(x.message, true); }
+      } });
+    } catch (x) { toast(x.message, true); }
+  }
+  return (
+    <div className="screen">
+      <MonthPicker ym={ym} setYm={setYm} />
+      {r && <Summary tone="teal" label={'Income in ' + monthLabel(ym)} total={rs(r.income)} subs={[['Salary', rs(r.salary)], ['Other', rs(r.otherIncome)]]} />}
+      <div className="card"><h2>Add income</h2><IncomeForm ym={ym} onSaved={refresh} /></div>
+      <div className="card">
+        <h2>Income this month</h2>
+        <Status state={list} />
+        {list.data && list.data.length === 0 && <Empty icon="💰" text="No income recorded for this month" />}
+        <div className="list">
+          {(list.data || []).map((i) => (
+            <div className="item" key={i.id}>
+              <div className="ava">{i.type === 'SALARY' ? '💼' : '✨'}</div>
+              <div className="grow">
+                <div style={{ fontWeight: 600 }}>{i.source}</div>
+                <div className="small muted">{dayLabel(i.date)} · {i.type === 'SALARY' ? 'Salary' : 'Other'}{i.note ? ' · ' + i.note : ''}</div>
+              </div>
+              <div className="amt num pos">{rs(i.amount)}</div>
+              <button className="link" onClick={() => setEditing(i)}>Edit</button>
+              <button className="link neg" onClick={() => del(i)}>✕</button>
+            </div>
+          ))}
+        </div>
+      </div>
+      {editing && (
+        <Modal title="Edit income" onClose={() => setEditing(null)}>
+          <IncomeForm ym={ym} initial={editing} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); refresh(); }} />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function IncomeSavingsModal({ ym, onClose, onChanged }) {
+  const toast = useToast();
+  const [inc, reloadInc] = useLoad(() => api('/income?ym=' + ym), [ym]);
+  const [sav, reloadSav] = useLoad(() => api('/savings?ym=' + ym), [ym]);
+  const [iType, setIType] = useState('SALARY');
+  const [iSrc, setISrc] = useState('');
+  const [iAmt, setIAmt] = useState('');
+  const [iDate, setIDate] = useState(defaultDateFor(ym));
+  const [sAmt, setSAmt] = useState('');
+  const [sNote, setSNote] = useState('');
+
+  async function run(fn, after) { try { await fn(); after(); onChanged(); } catch (e) { toast(e.message, true); } }
+  const addInc = () => Number(iAmt) > 0 ? run(() => api('/income', { method: 'POST', body: { date: iDate, type: iType, source: iSrc, amount: Number(iAmt) } }), () => { setIAmt(''); setISrc(''); reloadInc(); }) : toast('Enter an amount', true);
+  const addSav = () => Number(sAmt) > 0 ? run(() => api('/savings', { method: 'POST', body: { month: ym, amount: Number(sAmt), note: sNote } }), () => { setSAmt(''); setSNote(''); reloadSav(); }) : toast('Enter an amount', true);
+
+  return (
+    <Modal title={'Income & savings · ' + monthLabel(ym)} onClose={onClose}>
+      <div className="stack">
+        <h2 className="small muted">INCOME</h2>
+        <div className="list">
+          {(inc.data || []).map((i) => (
+            <div className="item" key={i.id}>
+              <div className="grow"><b>{i.source}</b> <span className="tag">{i.type === 'SALARY' ? 'Salary' : 'Other'}</span><div className="small muted">{dayLabel(i.date)}</div></div>
+              <div className="amt num">{rs(i.amount)}</div>
+              <button className="link neg" onClick={() => run(() => api('/income/' + i.id, { method: 'DELETE' }), reloadInc)}>✕</button>
+            </div>
+          ))}
+          {inc.data && inc.data.length === 0 && <div className="empty">No income this month</div>}
+        </div>
+        <div className="grid2">
+          <label className="f">Type<select value={iType} onChange={(e) => setIType(e.target.value)}><option value="SALARY">Salary</option><option value="OTHER">Other income</option></select></label>
+          <label className="f">Amount<input type="number" inputMode="decimal" min="0" value={iAmt} onChange={(e) => setIAmt(e.target.value)} /></label>
+          <label className="f">Source<input type="text" placeholder={iType === 'SALARY' ? 'Salary' : 'e.g. Freelance'} value={iSrc} onChange={(e) => setISrc(e.target.value)} /></label>
+          <label className="f">Date<input type="date" value={iDate} onChange={(e) => setIDate(e.target.value)} /></label>
+        </div>
+        <button className="btn" onClick={addInc}>Add income</button>
+
+        <h2 className="small muted" style={{ marginTop: 10 }}>SAVINGS SET ASIDE</h2>
+        <div className="list">
+          {(sav.data || []).map((s) => (
+            <div className="item" key={s.id}>
+              <div className="grow">{s.note || 'Savings'}</div>
+              <div className="amt num">{rs(s.amount)}</div>
+              <button className="link neg" onClick={() => run(() => api('/savings/' + s.id, { method: 'DELETE' }), reloadSav)}>✕</button>
+            </div>
+          ))}
+          {sav.data && sav.data.length === 0 && <div className="empty">Nothing saved yet</div>}
+        </div>
+        <div className="grid2">
+          <label className="f">Amount<input type="number" inputMode="decimal" min="0" value={sAmt} onChange={(e) => setSAmt(e.target.value)} /></label>
+          <label className="f">Note<input type="text" value={sNote} onChange={(e) => setSNote(e.target.value)} /></label>
+        </div>
+        <button className="btn" onClick={addSav}>Add savings</button>
+      </div>
+    </Modal>
+  );
+}
+
+function BudgetModal({ ym, pot, onClose, onSaved }) {
+  const toast = useToast();
+  const [v, setV] = useState(String(pot.budget));
+  async function save() {
+    if (v === '' || Number(v) < 0) return toast('Enter a budget', true);
+    try { await api('/pots/budgets', { method: 'PUT', body: { month: ym, potId: pot.potId, amount: Number(v) } }); onSaved(); onClose(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Modal title={pot.name + ' budget · ' + monthLabel(ym)} onClose={onClose}>
+      <div className="stack">
+        <input className="amount-input" type="number" inputMode="decimal" min="0" value={v} onChange={(e) => setV(e.target.value)} autoFocus />
+        <button className="btn big" onClick={save}>Save budget</button>
+      </div>
+    </Modal>
+  );
+}
+
+function MonthScreen({ ym, setYm, go }) {
+  const toast = useToast();
+  const [rep, reload] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const [isOpen, setIsOpen] = useState(false);
+  const [budgetPot, setBudgetPot] = useState(null);
+  const r = rep.data;
+
+  async function copyLast() {
+    if (!confirm('Copy ' + monthLabel(shiftMonth(ym, -1)) + ' budgets and bill amounts into ' + monthLabel(ym) + '?\nPaid bills are not changed.')) return;
+    try { const x = await api('/pots/copy-last-month?ym=' + ym, { method: 'POST' }); toast('Copied ' + x.budgetsCopied + ' budgets, ' + x.billsCopied + ' bills'); reload(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <div className="screen">
+      <MonthPicker ym={ym} setYm={setYm} />
+      <Status state={rep} />
+      {r && <>
+        <div className="quick">
+          <button onClick={() => go('expenses')}><span>↑</span>Add expense</button>
+          <button onClick={() => go('income')}><span>↓</span>Add income</button>
+          <button onClick={() => go('bills')}><span>☑</span>Pay bills</button>
+          <button onClick={() => go('plan')}><span>✎</span>Plan month</button>
+        </div>
+        <div className="card hero">
+          <div className="small muted">Money left in {monthLabel(ym)}</div>
+          <div className={'big num ' + (Number(r.moneyLeft) < 0 ? 'neg' : 'pos')}>{rs(r.moneyLeft)}</div>
+          <div className="small muted">income − bills − spending − savings</div>
+        </div>
+        <div className="grid2">
+          <div className="card stat"><span className="small muted">Salary</span><span className="v num">{rs(r.salary)}</span>
+            {Number(r.otherIncome) > 0 && <span className="small muted">+ other {rs(r.otherIncome)}</span>}</div>
+          <div className="card stat"><span className="small muted">Fixed bills</span><span className="v num">{rs(r.billsTotal)}</span>
+            <span className="small"><span className="pos">paid {rs(r.billsPaid)}</span> · <span style={{ color: 'var(--warn)' }}>pending {rs(r.billsPending)}</span></span></div>
+          <div className="card stat"><span className="small muted">Day-to-day spending</span><span className="v num">{rs(r.spending)}</span>
+            <span className="small muted">of {rs(r.budgetTotal)} budget</span></div>
+          <div className="card stat"><span className="small muted">Savings</span><span className="v num">{rs(r.savings)}</span></div>
+        </div>
+        <div className="row">
+          <button className="btn ghost grow" onClick={() => setIsOpen(true)}>+ Income / savings</button>
+          <button className="btn ghost grow" onClick={copyLast}>Copy last month</button>
+        </div>
+        <div className="card">
+          <h2>Budget pots <span style={{ textTransform: 'none', fontWeight: 400 }}>(tap to edit budget)</span></h2>
+          {r.pots.length === 0 && <div className="empty">No pots yet. Add them in Settings.</div>}
+          {r.pots.map((p) => (
+            <div className="pot" key={p.potId} onClick={() => setBudgetPot(p)}>
+              <div className="row between" style={{ marginBottom: 6 }}>
+                <b>{p.name}</b>
+                <span className="num small">{rs(p.spent)} / {rs(p.budget)}</span>
+              </div>
+              <Progress spent={p.spent} budget={p.budget} />
+              <div className={'small ' + (p.over ? 'neg' : 'muted')} style={{ marginTop: 5 }}>
+                {p.over ? 'Over by ' + rs(-Number(p.remaining)) : rs(p.remaining) + ' remaining'}
+              </div>
+            </div>
+          ))}
+        </div>
+      </>}
+      {isOpen && <IncomeSavingsModal ym={ym} onClose={() => setIsOpen(false)} onChanged={reload} />}
+      {budgetPot && <BudgetModal ym={ym} pot={budgetPot} onClose={() => setBudgetPot(null)} onSaved={reload} />}
+    </div>
+  );
+}
+
+/* Amount box that saves when you leave it (or press Enter) */
+function AmountField({ value, onCommit, width }) {
+  return <input className="bill-amt num" style={width ? { width } : undefined} type="number" inputMode="decimal" min="0"
+    key={String(value)} defaultValue={Number(value) === 0 ? '' : value} placeholder="0"
+    onKeyDown={(e) => e.key === 'Enter' && e.target.blur()}
+    onBlur={(e) => { const v = e.target.value === '' ? 0 : Number(e.target.value); if (v !== Number(value)) onCommit(v); }} />;
+}
+
+/* PLAN: salary -> fixed bills -> Bal 1 -> split into savings + pots -> what is still unplanned */
+function PlanScreen({ ym, setYm, goSettings }) {
+  const toast = useToast();
+  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const [bills, reloadBills] = useLoad(() => api('/bills?ym=' + ym), [ym]);
+  const [inc, reloadInc] = useLoad(() => api('/income?ym=' + ym), [ym]);
+  const [sav, reloadSav] = useLoad(() => api('/savings?ym=' + ym), [ym]);
+  const reload = () => { reloadRep(); reloadBills(); reloadInc(); reloadSav(); };
+  const r = rep.data;
+  const salaries = inc.data ? inc.data.filter((i) => i.type === 'SALARY') : [];
+  const savings = sav.data || [];
+
+  async function run(fn) { try { await fn(); reload(); } catch (e) { toast(e.message, true); } }
+  const setSalary = (v) => run(() => salaries.length
+    ? api('/income/' + salaries[0].id, { method: 'PUT', body: { date: salaries[0].date, type: 'SALARY', source: salaries[0].source, amount: v, note: salaries[0].note } })
+    : api('/income', { method: 'POST', body: { date: defaultDateFor(ym), type: 'SALARY', source: 'Salary', amount: v } }));
+  const setSavings = (v) => run(() => savings.length
+    ? api('/savings/' + savings[0].id, { method: 'PUT', body: { month: ym, amount: v, note: savings[0].note } })
+    : api('/savings', { method: 'POST', body: { month: ym, amount: v } }));
+  const setBill = (b, v) => run(() => api('/bills/' + b.id, { method: 'PUT', body: { amount: v } }));
+  const setBudget = (p, v) => run(() => api('/pots/budgets', { method: 'PUT', body: { month: ym, potId: p.potId, amount: v } }));
+  async function copyLast() {
+    if (!confirm('Copy ' + monthLabel(shiftMonth(ym, -1)) + ' budgets and bill amounts into ' + monthLabel(ym) + '?\nPaid bills are not changed.')) return;
+    run(async () => { const x = await api('/pots/copy-last-month?ym=' + ym, { method: 'POST' }); toast('Copied ' + x.budgetsCopied + ' budgets, ' + x.billsCopied + ' bills'); });
+  }
+  const unalloc = r ? Number(r.unallocated) : 0;
+
+  return (
+    <div className="screen">
+      <MonthPicker ym={ym} setYm={setYm} />
+      <Status state={rep} />
+      {r && <>
+        <div className="card">
+          <h2>1 · Salary</h2>
+          <div className="row between">
+            <div><b>{salaries.length ? salaries[0].source : 'Salary'}</b>
+              {Number(r.otherIncome) > 0 && <div className="small muted">+ other income {rs(r.otherIncome)} (add under Month)</div>}
+              {salaries.length > 1 && <div className="small neg">{salaries.length} salary entries; editing the first</div>}</div>
+            <AmountField value={r.salary && salaries.length ? salaries[0].amount : 0} onCommit={setSalary} width={150} />
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>2 · Permanent bills</h2>
+          {bills.data && bills.data.length === 0 && <div className="empty">No bills yet. Add your permanent bills in Settings.</div>}
+          <div className="list">
+            {(bills.data || []).map((b) => (
+              <div className="item" key={b.id}>
+                <div className="grow">{b.name} {b.status === 'PAID' && <span className="tag green">paid</span>}</div>
+                <AmountField value={b.amount} onCommit={(v) => setBill(b, v)} />
+              </div>
+            ))}
+          </div>
+          <div className="row between" style={{ marginTop: 8 }}>
+            <b>Bills total</b><b className="num">{rs(r.billsTotal)}</b>
+          </div>
+          <button className="link" onClick={goSettings}>Change default amounts for every month →</button>
+        </div>
+
+        <div className="card hero">
+          <div className="small muted">Bal 1 · salary − bills</div>
+          <div className={'big num ' + (Number(r.balanceAfterBills) < 0 ? 'neg' : '')}>{rs(r.balanceAfterBills)}</div>
+        </div>
+
+        <div className="card">
+          <h2>3 · Split Bal 1</h2>
+          <div className="row between" style={{ padding: '6px 0' }}>
+            <b>Savings</b><AmountField value={savings.reduce((s, x) => s + Number(x.amount), 0)} onCommit={setSavings} width={150} />
+          </div>
+          {savings.length > 1 && <div className="small neg">{savings.length} savings entries; editing the first</div>}
+          {r.pots.map((p) => (
+            <div className="row between" key={p.potId} style={{ padding: '6px 0', borderTop: '1px solid var(--line)' }}>
+              <div><b>{p.name}</b><div className="small muted">spent so far {rs(p.spent)}</div></div>
+              <AmountField value={p.budget} onCommit={(v) => setBudget(p, v)} width={150} />
+            </div>
+          ))}
+          <div className="row between" style={{ marginTop: 10, paddingTop: 10, borderTop: '2px solid var(--line)' }}>
+            <b>Not planned yet</b>
+            <b className={'num ' + (unalloc < 0 ? 'neg' : unalloc === 0 ? 'pos' : '')}>{rs(unalloc)}</b>
+          </div>
+          <div className={'small ' + (unalloc < 0 ? 'neg' : 'muted')}>
+            {unalloc < 0 ? 'You have planned ' + rs(-unalloc) + ' more than you have after bills.'
+              : unalloc === 0 ? 'Every rupee has a job.' : 'Give this a pot or put it in savings.'}
+          </div>
+        </div>
+        <button className="btn ghost" onClick={copyLast}>Copy last month’s bills &amp; budgets</button>
+      </>}
+    </div>
+  );
+}
+
+/* ============================== BILLS ============================== */
+function BillsScreen({ ym, setYm, view, setView }) {
+  return (
+    <div className="screen">
+      <div className="seg">
+        <button className={view === 'month' ? 'on' : ''} onClick={() => setView('month')}>This month</button>
+        <button className={view === 'list' ? 'on' : ''} onClick={() => setView('list')}>Permanent bill list</button>
+      </div>
+      {view === 'list' ? <BillList /> : <BillsMonth ym={ym} setYm={setYm} />}
+    </div>
+  );
+}
+
+function BillsMonth({ ym, setYm }) {
+  const toast = useToast();
+  const [bills, reloadBills] = useLoad(() => api('/bills?ym=' + ym), [ym]);
+  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const [name, setName] = useState('');
+  const [amt, setAmt] = useState('');
+  const refresh = () => { reloadBills(); reloadRep(); };
+
+  async function put(b, body) {
+    try { await api('/bills/' + b.id, { method: 'PUT', body }); refresh(); } catch (e) { toast(e.message, true); }
+  }
+  async function add() {
+    if (!name.trim() || amt === '' || Number(amt) < 0) return toast('Name and amount needed', true);
+    try { await api('/bills', { method: 'POST', body: { month: ym, name: name.trim(), amount: Number(amt) } }); setName(''); setAmt(''); toast('Bill added'); refresh(); }
+    catch (e) { toast(e.message, true); }
+  }
+  async function del(b) {
+    if (!confirm('Remove "' + b.name + '" from ' + monthLabel(ym) + '?')) return;
+    try { await api('/bills/' + b.id, { method: 'DELETE' }); refresh(); } catch (e) { toast(e.message, true); }
+  }
+  const r = rep.data;
+  return (
+    <>
+      <MonthPicker ym={ym} setYm={setYm} />
+      {r && <Summary tone="amber" label={'Fixed bills · ' + monthLabel(ym)} total={rs(r.billsTotal)} subs={[['Paid', rs(r.billsPaid)], ['Pending', rs(r.billsPending)]]} />}
+      <Status state={bills} />
+      <div className="card">
+        <h2>Checklist <span style={{ textTransform: 'none', fontWeight: 400 }}>(tick when paid, edit the amount if it changed)</span></h2>
+        {bills.data && bills.data.length === 0 && <Empty icon="🧾" text="No bills this month. Add them in the Permanent bill list." />}
+        <div className="list">
+          {(bills.data || []).map((b) => (
+            <div className="item" key={b.id}>
+              <button className={'check' + (b.status === 'PAID' ? ' on' : '')} aria-label="Toggle paid"
+                onClick={() => put(b, { status: b.status === 'PAID' ? 'PENDING' : 'PAID' })}>✓</button>
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600, textDecoration: b.status === 'PAID' ? 'line-through' : 'none', opacity: b.status === 'PAID' ? .6 : 1 }}>{b.name}</div>
+                <div className="small muted">{b.status === 'PAID' ? 'Paid ' + (b.paidDate ? dayLabel(b.paidDate) : '') : 'Pending'}</div>
+              </div>
+              <AmountField value={b.amount} onCommit={(v) => put(b, { amount: v })} />
+              <button className="link neg" onClick={() => del(b)}>✕</button>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="card">
+        <h2>Add a one-off bill for this month</h2>
+        <div className="grid2">
+          <input type="text" placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
+          <input type="number" inputMode="decimal" min="0" placeholder="Amount" value={amt} onChange={(e) => setAmt(e.target.value)} />
+        </div>
+        <button className="btn" style={{ marginTop: 10 }} onClick={add}>Add bill</button>
+      </div>
+    </>
+  );
+}
+
+/* the reusable list: every active item is created each month with its default amount */
+function BillList() {
+  const toast = useToast();
+  const [tpl, reload] = useLoad(() => api('/bill-templates'), []);
+  const [total, reloadTotal] = useLoad(() => api('/bill-templates/total'), []);
+  const [name, setName] = useState('');
+  const [amt, setAmt] = useState('');
+  const [editing, setEditing] = useState(null);
+  const refresh = () => { reload(); reloadTotal(); };
+
+  async function add() {
+    if (!name.trim() || amt === '' || Number(amt) < 0) return toast('Name and amount needed', true);
+    try { await api('/bill-templates', { method: 'POST', body: { name: name.trim(), defaultAmount: Number(amt), active: true } }); setName(''); setAmt(''); toast('Added to the bill list'); refresh(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <>
+      <Summary tone="amber" label="Permanent bills every month" total={rs(total.data ? total.data.total : 0)}
+        subs={[['Items', String((tpl.data || []).filter((t) => t.active).length)]]} />
+      <div className="card">
+        <h2>Add a permanent bill</h2>
+        <div className="grid2">
+          <input type="text" placeholder="e.g. Rent, SLT, Netflix" value={name} onChange={(e) => setName(e.target.value)} />
+          <input type="number" inputMode="decimal" min="0" placeholder="Default amount" value={amt} onChange={(e) => setAmt(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && add()} />
+        </div>
+        <button className="btn" style={{ marginTop: 10 }} onClick={add}>Add to list</button>
+        <div className="small muted" style={{ marginTop: 8 }}>New months start with these amounts. Changing one here does not alter months that already exist; edit those under “This month”.</div>
+      </div>
+      <div className="card">
+        <h2>Your bill list</h2>
+        <Status state={tpl} />
+        {tpl.data && tpl.data.length === 0 && <Empty icon="📋" text="No permanent bills yet" />}
+        <div className="list">
+          {(tpl.data || []).map((t) => (
+            <div className="item" key={t.id} style={{ opacity: t.active ? 1 : .5 }}>
+              <div className="ava">🧾</div>
+              <div className="grow"><div style={{ fontWeight: 600 }}>{t.name}</div>{!t.active && <span className="tag">paused</span>}</div>
+              <div className="amt num">{rs(t.defaultAmount)}</div>
+              <button className="link" onClick={() => setEditing(t)}>Edit</button>
+            </div>
+          ))}
+        </div>
+      </div>
+      {editing && <BillTemplateModal t={editing} onClose={() => setEditing(null)} onSaved={refresh} />}
+    </>
+  );
+}
+
+function BillTemplateModal({ t, onClose, onSaved }) {
+  const toast = useToast();
+  const [name, setName] = useState(t.name);
+  const [amt, setAmt] = useState(String(t.defaultAmount));
+  const [active, setActive] = useState(t.active);
+  async function save() {
+    if (!name.trim() || amt === '' || Number(amt) < 0) return toast('Name and amount needed', true);
+    try { await api('/bill-templates/' + t.id, { method: 'PUT', body: { name: name.trim(), defaultAmount: Number(amt), active } }); onSaved(); onClose(); }
+    catch (e) { toast(e.message, true); }
+  }
+  async function del() {
+    if (!confirm('Remove "' + t.name + '" from the permanent list? Past months keep their entries.')) return;
+    try { await api('/bill-templates/' + t.id, { method: 'DELETE' }); onSaved(); onClose(); } catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Modal title="Edit permanent bill" onClose={onClose}>
+      <div className="stack">
+        <label className="f">Name<input type="text" value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label className="f">Default monthly amount<input type="number" inputMode="decimal" min="0" value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+        <label className="row small" style={{ gap: 8 }}><input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Include in new months</label>
+        <div className="row"><button className="btn danger" onClick={del}>Delete</button><button className="btn grow" onClick={save}>Save</button></div>
+      </div>
+    </Modal>
+  );
+}
+
+function ReportScreen({ ym, setYm }) {
+  const toast = useToast();
+  const [rep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
+  const r = rep.data;
+  const exp = (kind) => download('/export?ym=' + ym + (kind ? '&kind=' + kind : ''), 'wallet-' + ym + (kind ? '-' + kind : '') + '.csv').catch((e) => toast(e.message, true));
+  const arrow = { up: '▲', down: '▼', new: '● new', same: '–' };
+  return (
+    <div className="screen">
+      <MonthPicker ym={ym} setYm={setYm} />
+      <Status state={rep} />
+      {r && <>
+        <div className="card">
+          <h2>Where the money went</h2>
+          <HBarChart items={[
+            { label: 'Income', value: r.income, color: 'var(--c-income)' },
+            { label: 'Fixed bills', value: r.billsTotal, color: 'var(--c-bills)' },
+            { label: 'Day-to-day', value: r.spending, color: 'var(--c-spend)' },
+            { label: 'Savings', value: r.savings, color: 'var(--c-save)' }]} />
+          <div className="row between" style={{ marginTop: 8 }}>
+            <span className="muted">Money left</span>
+            <b className={'num ' + (Number(r.moneyLeft) < 0 ? 'neg' : 'pos')}>{rs(r.moneyLeft)}</b>
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>Spending by category</h2>
+          {r.categories.length === 0 ? <div className="empty">No spending this month</div> :
+            <HBarChart items={r.categories.filter((c) => Number(c.amount) > 0).map((c) => ({ label: c.name, value: c.amount }))} />}
+        </div>
+
+        <div className="card">
+          <h2>Budget vs actual</h2>
+          {r.pots.map((p) => (
+            <div key={p.potId} style={{ marginBottom: 10 }}>
+              <div className="row between"><b>{p.name}</b><span className="small num">{rs(p.spent)} of {rs(p.budget)}</span></div>
+              <Progress spent={p.spent} budget={p.budget} />
+              <div className={'small ' + (p.over ? 'neg' : 'muted')}>{p.over ? 'Over by ' + rs(-Number(p.remaining)) : rs(p.remaining) + ' left'}</div>
+            </div>
+          ))}
+        </div>
+
+        <div className="card">
+          <h2>Biggest 10 expenses</h2>
+          <div className="list">
+            {r.topExpenses.map((e) => (
+              <div className="item" key={e.id}>
+                <div className="grow"><div style={{ fontWeight: 600 }}>{e.description}</div><div className="small muted">{dayLabel(e.date)} · {e.potName} · {e.categoryName}</div></div>
+                <div className="amt num">{rs(e.amount)}</div>
+              </div>
+            ))}
+            {r.topExpenses.length === 0 && <div className="empty">Nothing yet</div>}
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>vs {monthLabel(r.previousYm)}</h2>
+          <div className="row between" style={{ marginBottom: 8 }}>
+            <span className="muted">Total spending</span>
+            <span className="num">{rs(r.spending)} <span className="muted">(was {rs(r.previousSpending)})</span></span>
+          </div>
+          <table>
+            <thead><tr><th>Category</th><th>Now</th><th>Before</th><th>Change</th></tr></thead>
+            <tbody>
+              {r.categories.map((c) => (
+                <tr key={c.categoryId}>
+                  <td>{c.name}</td><td className="num">{rs(c.amount)}</td><td className="num muted">{rs(c.previous)}</td>
+                  <td className={'num ' + (c.trend === 'up' || c.trend === 'new' ? 'neg' : c.trend === 'down' ? 'pos' : 'muted')}>
+                    {arrow[c.trend]} {c.trend === 'same' ? '' : rs(Math.abs(Number(c.change)))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="card">
+          <h2>Pending bills</h2>
+          {r.pendingBills.length === 0 ? <div className="empty">All bills paid 🎉</div> :
+            <div className="list">{r.pendingBills.map((b) => <div className="item" key={b.id}><div className="grow">{b.name}</div><div className="amt num">{rs(b.amount)}</div></div>)}</div>}
+        </div>
+
+        <div className="card">
+          <h2>Open loans</h2>
+          {r.openLoans.length === 0 ? <div className="empty">No open loans</div> :
+            <div className="list">{r.openLoans.map((l) => (
+              <div className="item" key={l.person}>
+                <div className="grow">{l.person}</div>
+                <div className={'amt num ' + (Number(l.net) >= 0 ? 'pos' : 'neg')}>{Number(l.net) >= 0 ? 'owes you ' : 'you owe '}{rs(Math.abs(Number(l.net)))}</div>
+              </div>))}</div>}
+        </div>
+
+        <div className="row">
+          <button className="btn ghost grow" onClick={() => exp('')}>Export month CSV</button>
+          <button className="btn ghost grow" onClick={() => exp('expenses')}>Expenses only</button>
+        </div>
+        <div className="card full">
+          <h2>Google Sheets</h2>
+          <SheetSync qs={'ym=' + ym} label={monthLabel(ym)} />
+          <button className="btn ghost" onClick={() => download('/export/xlsx?ym=' + ym, 'wallet-' + ym + '.xlsx').catch((e) => toast(e.message, true))}>Or download {monthLabel(ym)} as an .xlsx file</button>
+          <div className="small muted" style={{ marginTop: 8 }}>In Google Sheets: File → Import → Upload → choose “Insert new sheet(s)”. The month arrives as its own tab with income, bills, Bal 1, plan and expenses.</div>
+        </div>
+      </>}
+    </div>
+  );
+}
+
+function YearScreen({ ym, setYm, goReport }) {
+  const toast = useToast();
+  const [year, setYear] = useState(Number(ym.slice(0, 4)));
+  const [rep] = useLoad(() => api('/reports/year?y=' + year), [year]);
+  const r = rep.data;
+  return (
+    <div className="screen">
+      <div className="monthpick">
+        <button onClick={() => setYear(year - 1)}>‹</button>
+        <input type="text" readOnly value={year} />
+        <button onClick={() => setYear(year + 1)}>›</button>
+      </div>
+      <Status state={rep} />
+      {r && <>
+        <div className="card">
+          <h2>Income, bills, spending, savings</h2>
+          <YearChart months={r.months} />
+          <Legend items={[['var(--c-income)', 'Income'], ['var(--c-bills)', 'Bills'], ['var(--c-spend)', 'Spending'], ['var(--c-save)', 'Savings'], ['var(--danger)', 'Over budget']]} />
+        </div>
+        <div className="card">
+          <h2>Months over budget</h2>
+          {r.overBudgetMonths.length === 0 ? <div className="empty">No month went over budget</div> :
+            <div className="list">{r.months.filter((m) => m.overBudget).map((m) => (
+              <div className="item" key={m.ym}><div className="grow"><b>{monthLabel(m.ym)}</b><div className="small neg">{m.overPots.join(', ')}</div></div>
+                <button className="link" onClick={() => goReport(m.ym)}>Report</button></div>))}</div>}
+        </div>
+        <div className="card full">
+          <h2>12-month table</h2>
+          <div className="scroll-x">
+            <table>
+              <thead><tr><th>Month</th><th>Income</th><th>Bills</th><th>Spent</th><th>Saved</th><th>Left</th></tr></thead>
+              <tbody>
+                {r.months.map((m) => (
+                  <tr key={m.ym} className={m.overBudget ? 'over' : ''} onClick={() => goReport(m.ym)} style={{ cursor: 'pointer' }}>
+                    <td>{shortMonth(m.ym)}{m.overBudget ? ' ⚠' : ''}</td>
+                    <td className="num">{rs(m.income)}</td><td className="num">{rs(m.bills)}</td><td className="num">{rs(m.spending)}</td>
+                    <td className="num">{rs(m.savings)}</td><td className={'num ' + (Number(m.left) < 0 ? 'neg' : '')}>{rs(m.left)}</td>
+                  </tr>))}
+              </tbody>
+              <tfoot><tr><td>Total</td><td className="num">{rs(r.totals.income)}</td><td className="num">{rs(r.totals.bills)}</td><td className="num">{rs(r.totals.spending)}</td><td className="num">{rs(r.totals.savings)}</td><td className="num">{rs(r.totals.left)}</td></tr></tfoot>
+            </table>
+          </div>
+        </div>
+        <div className="card full">
+          <h2>Google Sheets &amp; export</h2>
+          <SheetSync qs={'y=' + year} label={'all of ' + year} />
+          <div className="row wrap">
+            <button className="btn" onClick={() => download('/export/xlsx?y=' + year, 'wallet-' + year + '.xlsx').catch((e) => toast(e.message, true))}>{year} to Google Sheets (one tab per month)</button>
+            <button className="btn ghost" onClick={() => download('/export?y=' + year, 'wallet-' + year + '.csv').catch((e) => toast(e.message, true))}>{year} CSV</button>
+          </div>
+          <div className="small muted" style={{ marginTop: 8 }}>In Google Sheets: File → Import → Upload → “Insert new sheet(s)”. Every month that has data becomes a tab.</div>
+        </div>
+      </>}
+    </div>
+  );
+}
+
+function LoanForm({ people, onClose, onSaved }) {
+  const toast = useToast();
+  const [person, setPerson] = useState('');
+  const [dir, setDir] = useState('LENT');
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState(todayStr());
+  const [note, setNote] = useState('');
+  async function save() {
+    if (!person.trim() || !(Number(amount) > 0)) return toast('Person and amount needed', true);
+    try { await api('/loans', { method: 'POST', body: { person: person.trim(), direction: dir, amount: Number(amount), date, note } }); onSaved(); onClose(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Modal title="New loan" onClose={onClose}>
+      <div className="stack">
+        <div className="chips">
+          <button className={'chip' + (dir === 'LENT' ? ' on' : '')} onClick={() => setDir('LENT')}>I lent</button>
+          <button className={'chip' + (dir === 'BORROWED' ? ' on' : '')} onClick={() => setDir('BORROWED')}>I borrowed</button>
+        </div>
+        <label className="f">Person<input type="text" list="people" value={person} onChange={(e) => setPerson(e.target.value)} /></label>
+        <datalist id="people">{people.map((p) => <option key={p} value={p} />)}</datalist>
+        <input className="amount-input" type="number" inputMode="decimal" min="0" placeholder="0" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <label className="f">Date<input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+        <label className="f">Note<input type="text" value={note} onChange={(e) => setNote(e.target.value)} /></label>
+        <button className="btn big" onClick={save}>Save</button>
+      </div>
+    </Modal>
+  );
+}
+
+function RepaymentForm({ loan, onClose, onSaved }) {
+  const toast = useToast();
+  const [amount, setAmount] = useState(String(loan.balance));
+  const [date, setDate] = useState(todayStr());
+  async function save() {
+    if (!(Number(amount) > 0)) return toast('Enter an amount', true);
+    try { await api('/loans/' + loan.id + '/repayments', { method: 'POST', body: { date, amount: Number(amount) } }); onSaved(); onClose(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Modal title={'Repayment · ' + loan.person} onClose={onClose}>
+      <div className="stack">
+        <div className="muted small">Balance {rs(loan.balance)}</div>
+        <input className="amount-input" type="number" inputMode="decimal" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <label className="f">Date<input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+        <button className="btn big" onClick={save}>Record repayment</button>
+      </div>
+    </Modal>
+  );
+}
+
+function LoansScreen() {
+  const toast = useToast();
+  const [data, reload] = useLoad(() => api('/loans'), []);
+  const [open, setOpen] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const [repaying, setRepaying] = useState(null);
+  const d = data.data;
+  async function run(fn) { try { await fn(); reload(); } catch (e) { toast(e.message, true); } }
+  return (
+    <div className="screen">
+      <button className="btn" onClick={() => setAdding(true)}>+ New loan</button>
+      <Status state={data} />
+      {d && d.people.length === 0 && <div className="empty">No loans recorded</div>}
+      {d && d.people.map((p) => {
+        const loans = d.loans.filter((l) => l.person.trim().toLowerCase() === p.person.trim().toLowerCase());
+        const net = Number(p.net);
+        return (
+          <div className="card" key={p.person}>
+            <div className="row between" onClick={() => setOpen(open === p.person ? null : p.person)} style={{ cursor: 'pointer' }}>
+              <div><b style={{ fontSize: 16 }}>{p.person}</b>
+                <div className={'small ' + (net > 0 ? 'pos' : net < 0 ? 'neg' : 'muted')}>
+                  {net > 0 ? 'owes you ' + rs(net) : net < 0 ? 'you owe ' + rs(-net) : 'settled'}
+                </div></div>
+              <span className="muted">{open === p.person ? '▲' : '▼'}</span>
+            </div>
+            {open === p.person && (
+              <div className="list" style={{ marginTop: 10 }}>
+                {loans.map((l) => (
+                  <div key={l.id} style={{ padding: '10px 0', borderTop: '1px solid var(--line)' }}>
+                    <div className="row between">
+                      <div><span className={'tag ' + (l.direction === 'LENT' ? 'green' : 'amber')}>{l.direction === 'LENT' ? 'Lent' : 'Borrowed'}</span> <b className="num">{rs(l.amount)}</b>
+                        <div className="small muted">{dayLabel(l.date)}{l.note ? ' · ' + l.note : ''}</div></div>
+                      <div style={{ textAlign: 'right' }}>
+                        <span className={'tag ' + (l.status === 'OPEN' ? 'amber' : 'green')}>{l.status === 'OPEN' ? 'Open' : 'Settled'}</span>
+                        <div className="small num">{rs(l.balance)} left</div>
+                      </div>
+                    </div>
+                    {l.repayments.map((r) => (
+                      <div key={r.id} className="row between small muted" style={{ paddingLeft: 10, marginTop: 4 }}>
+                        <span>↳ repaid {dayLabel(r.date)}</span><span className="num">{rs(r.amount)}
+                          <button className="link neg" onClick={() => confirm('Delete this repayment?') && run(() => api('/loans/repayments/' + r.id, { method: 'DELETE' }))}>✕</button></span>
+                      </div>))}
+                    <div className="row" style={{ marginTop: 8 }}>
+                      {l.status === 'OPEN' && <button className="btn sm ghost" onClick={() => setRepaying(l)}>+ Repayment</button>}
+                      <button className="btn sm danger" onClick={() => confirm('Delete this loan and its repayments?') && run(() => api('/loans/' + l.id, { method: 'DELETE' }))}>Delete</button>
+                    </div>
+                  </div>))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {adding && <LoanForm people={d ? d.people.map((p) => p.person) : []} onClose={() => setAdding(false)} onSaved={reload} />}
+      {repaying && <RepaymentForm loan={repaying} onClose={() => setRepaying(null)} onSaved={reload} />}
+    </div>
+  );
+}
+
+/* ---------- settings ---------- */
+function ListEditor({ title, hint, items, fields, onSave, onDelete, onAdd, blank }) {
+  const toast = useToast();
+  const [drafts, setDrafts] = useState({});
+  const [fresh, setFresh] = useState(blank);
+  const val = (it, k) => (drafts[it.id] && k in drafts[it.id] ? drafts[it.id][k] : it[k]);
+  const set = (it, k, v) => setDrafts({ ...drafts, [it.id]: { ...(drafts[it.id] || {}), [k]: v } });
+  const run = async (fn) => { try { await fn(); } catch (e) { toast(e.message, true); } };
+  const input = (f, v, on) => f.type === 'checkbox'
+    ? <label className="small row" style={{ gap: 6 }}><input type="checkbox" checked={!!v} onChange={(e) => on(e.target.checked)} />{f.label}</label>
+    : <input type={f.type === 'number' ? 'number' : 'text'} inputMode={f.type === 'number' ? 'decimal' : undefined} min={f.type === 'number' ? 0 : undefined}
+        placeholder={f.label} value={v === undefined || v === null ? '' : v} onChange={(e) => on(e.target.value)} style={f.width ? { width: f.width } : undefined} />;
+  return (
+    <div className="card">
+      <h2>{title}</h2>
+      {hint && <div className="small muted" style={{ marginBottom: 8 }}>{hint}</div>}
+      <div className="list">
+        {items.map((it) => (
+          <div className="item" key={it.id} style={{ flexWrap: 'wrap' }}>
+            {fields.map((f) => <div key={f.key} className={f.type === 'checkbox' ? '' : 'grow'} style={{ minWidth: f.type === 'number' ? 90 : 120 }}>{input(f, val(it, f.key), (v) => set(it, f.key, v))}</div>)}
+            {drafts[it.id] && <button className="btn sm" onClick={() => run(async () => { await onSave(it, { ...it, ...drafts[it.id] }); const d = { ...drafts }; delete d[it.id]; setDrafts(d); })}>Save</button>}
+            <button className="link neg" onClick={() => confirm('Delete "' + (it.name) + '"?') && run(() => onDelete(it))}>✕</button>
+          </div>
+        ))}
+      </div>
+      <div className="row wrap" style={{ marginTop: 10 }}>
+        {fields.filter((f) => f.type !== 'checkbox').map((f) => <div key={f.key} className="grow" style={{ minWidth: f.type === 'number' ? 90 : 120 }}>{input(f, fresh[f.key], (v) => setFresh({ ...fresh, [f.key]: v }))}</div>)}
+        <button className="btn sm" onClick={() => run(async () => { await onAdd(fresh); setFresh(blank); })}>Add</button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- Google Sheet sync ---------- */
+function SheetSync({ qs, label }) {
+  const toast = useToast();
+  const [st] = useLoad(() => api('/sheets/status'), []);
+  const [busy, setBusy] = useState(false);
+  const s = st.data;
+  async function sync() {
+    setBusy(true);
+    try { const r = await api('/sheets/sync?' + qs, { method: 'POST' }); toast('✓ Google Sheet updated: ' + r.tabs.join(', ')); }
+    catch (e) { toast(e.message, true); } finally { setBusy(false); }
+  }
+  if (!s) return null;
+  if (!s.configured) return <div className="small muted" style={{ marginBottom: 10 }}>Google Sheet sync isn’t set up yet. See Settings → Google Sheet.</div>;
+  return (
+    <div className="row wrap" style={{ marginBottom: 10 }}>
+      <button className="btn" disabled={busy} onClick={sync}>{busy ? 'Syncing…' : 'Sync ' + label + ' to Google Sheet'}</button>
+      <a className="link" href={s.sheetUrl} target="_blank" rel="noreferrer">Open sheet ↗</a>
+    </div>
+  );
+}
+
+function SheetSettings() {
+  const [st] = useLoad(() => api('/sheets/status'), []);
+  const s = st.data;
+  const year = new Date().getFullYear();
+  if (!s) return <Status state={st} />;
+  return (
+    <div className="stack">
+      {s.configured
+        ? <div><span className="tag green">Connected</span> <span className="small muted">as {s.serviceAccountEmail}</span></div>
+        : <div><span className="tag amber">Not set up</span> <span className="small muted">{s.problem}</span></div>}
+      {s.configured && <>
+        <SheetSync qs={'ym=' + thisMonth()} label={monthLabel(thisMonth())} />
+        <SheetSync qs={'y=' + year} label={'all of ' + year} />
+      </>}
+      <div className="small muted">Each month is written to its own tab named “Wallet YYYY-MM”. Wallet only changes tabs with that name; your other tabs are never touched. Data flows one way: Wallet → sheet.</div>
+      <details>
+        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>How to set it up</summary>
+        <ol className="small" style={{ paddingLeft: 18, lineHeight: 1.7 }}>
+          <li>In Google Cloud Console create a project and enable the <b>Google Sheets API</b>.</li>
+          <li>IAM &amp; Admin → Service accounts → create one → Keys → Add key → <b>JSON</b> (a file downloads).</li>
+          <li>Open your Google Sheet → Share → add the service account’s email{s.serviceAccountEmail ? ' (' + s.serviceAccountEmail + ')' : ' (the client_email inside the JSON)'} as an <b>Editor</b>.</li>
+          <li>Set <code>GOOGLE_SHEET_ID</code> (the sheet link or its id) and <code>GOOGLE_SA_FILE</code> (path to the JSON file; on Render use <code>GOOGLE_SA_JSON</code> with the file’s contents), then restart Wallet.</li>
+        </ol>
+      </details>
+    </div>
+  );
+}
+
+function CatalogModal({ edit, onClose, onSaved }) {
+  const toast = useToast();
+  const isPot = edit.kind === 'pot';
+  const it = edit.item;
+  const isNew = !it.id;
+  const path = isPot ? '/pots' : '/categories';
+  const [name, setName] = useState(it.name);
+  const [budget, setBudget] = useState(it.defaultBudget === '' || it.defaultBudget == null ? '' : String(it.defaultBudget));
+  const [active, setActive] = useState(it.active);
+  async function save() {
+    if (!name.trim()) return toast('Enter a name', true);
+    const body = isPot ? { name: name.trim(), defaultBudget: Number(budget || 0), active } : { name: name.trim(), active };
+    try {
+      if (isNew) await api(path, { method: 'POST', body }); else await api(path + '/' + it.id, { method: 'PUT', body });
+      toast('Saved'); onSaved(); onClose();
+    } catch (e) { toast(e.message, true); }
+  }
+  async function del() {
+    if (!confirm('Delete "' + it.name + '"? If it already has expenses it is hidden instead, so your history stays correct.')) return;
+    try { await api(path + '/' + it.id, { method: 'DELETE' }); onSaved(); onClose(); } catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Modal title={(isNew ? 'New ' : 'Edit ') + (isPot ? 'pot' : 'category')} onClose={onClose}>
+      <div className="stack">
+        <label className="f">Name<input type="text" autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
+        {isPot && <label className="f">Default monthly budget (Rs)<input type="number" inputMode="decimal" min="0" value={budget} onChange={(e) => setBudget(e.target.value)} /></label>}
+        <label className="row small" style={{ gap: 8 }}><input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Show in the add-expense screen</label>
+        <div className="row">{!isNew && <button className="btn danger" onClick={del}>Delete</button>}<button className="btn grow" onClick={save}>Save</button></div>
+      </div>
+    </Modal>
+  );
+}
+
+function SettingsScreen({ meta, reloadMeta }) {
+  const toast = useToast();
+  const [file, setFile] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [result, setResult] = useState(null);
+  const [key, setKey] = useState(localStorage.getItem(KEY_STORE) || '');
+  const num = (v) => (v === '' || v === null || v === undefined ? 0 : Number(v));
+
+  async function doImport() {
+    if (!file) return toast('Choose a CSV file', true);
+    const form = new FormData(); form.append('file', file);
+    try { setResult(await api('/import', { method: 'POST', form })); reloadMeta(); setFile(null); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <div className="screen">
+      <div className="card">
+        <div className="row between" style={{ marginBottom: 6 }}>
+          <h2 style={{ margin: 0 }}>Budget pots</h2>
+          <button className="btn sm" onClick={() => setEdit({ kind: 'pot', item: { name: '', defaultBudget: '', active: true } })}>+ Add pot</button>
+        </div>
+        <div className="small muted">The default budget applies to every month that has no budget of its own. Set a month’s budget on the Plan screen.</div>
+        <div className="list" style={{ marginTop: 6 }}>
+          {meta.pots.map((p) => (
+            <div className="item" key={p.id} style={{ opacity: p.active ? 1 : .5 }}>
+              <div className="ava">👛</div>
+              <div className="grow"><div style={{ fontWeight: 600 }}>{p.name}</div>{!p.active && <span className="tag">hidden</span>}</div>
+              <div className="amt num">{rs(p.defaultBudget)}</div>
+              <button className="link" onClick={() => setEdit({ kind: 'pot', item: p })}>Edit</button>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="card">
+        <div className="row between" style={{ marginBottom: 6 }}>
+          <h2 style={{ margin: 0 }}>Categories</h2>
+          <button className="btn sm" onClick={() => setEdit({ kind: 'cat', item: { name: '', active: true } })}>+ Add category</button>
+        </div>
+        <div className="list" style={{ marginTop: 6 }}>
+          {meta.cats.map((c) => (
+            <div className="item" key={c.id} style={{ opacity: c.active ? 1 : .5 }}>
+              <div className="ava">{catIcon(c.name)}</div>
+              <div className="grow"><div style={{ fontWeight: 600 }}>{c.name}</div>{!c.active && <span className="tag">hidden</span>}</div>
+              <button className="link" onClick={() => setEdit({ kind: 'cat', item: c })}>Edit</button>
+            </div>
+          ))}
+        </div>
+      </div>
+      {edit && <CatalogModal edit={edit} onClose={() => setEdit(null)} onSaved={reloadMeta} />}
+      <div className="card">
+        <h2>Google Sheet</h2>
+        <SheetSettings />
+      </div>
+      <div className="card">
+        <h2>Import expenses from CSV</h2>
+        <div className="small muted" style={{ marginBottom: 8 }}>Columns: date, description, amount, pot, category. Unknown pots/categories are created; repeated rows are skipped.</div>
+        <input type="file" accept=".csv,text/csv" onChange={(e) => { setFile(e.target.files[0] || null); setResult(null); }} />
+        <button className="btn" style={{ marginTop: 10 }} onClick={doImport}>Import</button>
+        {result && <div style={{ marginTop: 10 }}>
+          <b>{result.imported} imported</b> · {result.duplicates} duplicates · {result.skipped} skipped
+          {result.errors.length > 0 && <ul className="small neg">{result.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+        </div>}
+      </div>
+      <div className="card">
+        <h2>Access key</h2>
+        <div className="small muted" style={{ marginBottom: 8 }}>Only needed if the server has APP_ACCESS_KEY set. Stored on this device.</div>
+        <div className="row"><input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Access key" />
+          <button className="btn sm" onClick={() => { key ? localStorage.setItem(KEY_STORE, key) : localStorage.removeItem(KEY_STORE); toast('Saved'); }}>Save</button></div>
+      </div>
+    </div>
+  );
+}
+
+function Notifications({ onClose, onRead }) {
+  const [n, reload] = useLoad(() => api('/notifications'), []);
+  const toast = useToast();
+  useEffect(() => {
+    if (n.data) {
+      const unread = n.data.filter((x) => !x.readAt);
+      if (unread.length) Promise.all(unread.map((x) => api('/notifications/' + x.id + '/read', { method: 'POST' }))).then(onRead).catch((e) => toast(e.message, true));
+    }
+  }, [n.data]);
+  return (
+    <Modal title="Notifications" onClose={onClose}>
+      <Status state={n} />
+      {n.data && n.data.length === 0 && <div className="empty">Nothing yet. On the last day of each month a month-end reminder appears here.</div>}
+      <div className="list">
+        {(n.data || []).map((x) => (
+          <div className="item" key={x.id} style={{ display: 'block' }}>
+            <b>{x.title}</b> {x.month && <span className="tag">{monthLabel(x.month)}</span>}
+            <div className="small muted" style={{ marginTop: 4 }}>{x.body}</div>
+          </div>))}
+      </div>
+    </Modal>
+  );
+}
+
+/* ============================== app shell ============================== */
+const TABS = [
+  ['month', '◔', 'Home'], ['income', '↓', 'Income'], ['expenses', '↑', 'Expenses'], ['bills', '☑', 'Bills'], ['plan', '✎', 'Plan'],
+];
+/* desktop sidebar: every function, grouped */
+const SIDE = [
+  ['Daily', [['expenses', '↑', 'Expenses'], ['income', '↓', 'Income'], ['bills', '☑', 'Fixed bills']]],
+  ['Plan & review', [['month', '◔', 'Home'], ['plan', '✎', 'Monthly plan'], ['report', '▤', 'Month-end report'], ['year', '▥', 'Year view']]],
+  ['More', [['loans', '⇄', 'Loans'], ['settings', '⚙', 'Settings']]],
+];
+const TITLES = { month: 'Home', income: 'Income', expenses: 'Expenses', bills: 'Fixed bills', plan: 'Monthly plan', report: 'Month-end report', year: 'Year view', loans: 'Loans', settings: 'Settings' };
+const MENU = [['report', '▤', 'Month-end report'], ['year', '▥', 'Year view'], ['loans', '⇄', 'Loans'], ['settings', '⚙', 'Settings']];
+
+function App() {
+  const [tab, setTab] = useState('expenses');
+  const [billsView, setBillsView] = useState('month');
+  const [showMenu, setShowMenu] = useState(false);
+  const [ym, setYm] = useState(thisMonth());
+  const [meta, setMeta] = useState(null);
+  const [wake, setWake] = useState(0);
+  const [toastMsg, setToastMsg] = useState(null);
+  const [needKey, setNeedKey] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [showNotes, setShowNotes] = useState(false);
+  const [unread, setUnread] = useState(0);
+
+  const notify = useCallback((msg, err, action) => { setToastMsg({ msg, err, action }); clearTimeout(window.__t); window.__t = setTimeout(() => setToastMsg(null), action ? 7000 : 2600); }, []);
+
+  const reloadMeta = useCallback(async () => {
+    const [pots, cats] = await Promise.all([api('/pots'), api('/categories')]);
+    setMeta({ pots, cats });
+  }, []);
+
+  useEffect(() => {
+    const onAuth = () => setNeedKey(true);
+    window.addEventListener('wallet-auth', onAuth);
+    return () => window.removeEventListener('wallet-auth', onAuth);
+  }, []);
+
+  // the free host sleeps: keep retrying until the server answers
+  useEffect(() => {
+    if (meta || needKey) return;
+    let live = true;
+    reloadMeta().catch(() => { if (live) setTimeout(() => setWake((w) => w + 1), 3000); });
+    return () => { live = false; };
+  }, [wake, needKey]);
+
+  const refreshUnread = useCallback(() => {
+    api('/notifications').then((l) => setUnread(l.filter((x) => !x.readAt).length)).catch(() => {});
+  }, []);
+  useEffect(() => { if (meta) refreshUnread(); }, [!!meta]);
+
+  if (needKey) {
+    return (
+      <Modal title="Access key needed">
+        <div className="stack">
+          <input type="password" placeholder="Access key" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} />
+          <button className="btn big" onClick={() => { localStorage.setItem(KEY_STORE, keyInput); location.reload(); }}>Continue</button>
+        </div>
+      </Modal>
+    );
+  }
+  if (!meta) return <div className="splash"><div style={{ fontSize: 40 }}>👛</div><h2>Wallet</h2><p>Waking up the server…<br />This can take up to a minute after a quiet spell.</p></div>;
+
+  const goReport = (m) => { setYm(m); setTab('report'); };
+  return (
+    <ToastCtx.Provider value={notify}>
+      <div className="app">
+      <aside className="sidebar">
+        <div className="brand">👛 Wallet</div>
+        {SIDE.map(([group, items]) => (
+          <div key={group}>
+            <div className="side-group">{group}</div>
+            {items.map(([id, ico, label]) => (
+              <button key={id} className={'side-item' + (tab === id ? ' on' : '')}
+                onClick={() => { if (id === 'bills') setBillsView('month'); setTab(id); }}><span className="side-ico">{ico}</span>{label}</button>
+            ))}
+          </div>
+        ))}
+        <div className="side-foot small muted">Totals are always calculated from your entries.</div>
+      </aside>
+      <div className="main">
+      <div className="topbar">
+        <h1><span className="mobile-only">👛 Wallet</span><span className="desktop-only">{TITLES[tab]}</span></h1>
+        <div className="row" style={{ gap: 0 }}>
+          <button className="bell" onClick={() => setShowNotes(true)} aria-label="Notifications">🔔{unread > 0 && <span className="badge">{unread}</span>}</button>
+          <button className="bell mobile-only" onClick={() => setShowMenu(true)} aria-label="Menu">☰</button>
+        </div>
+      </div>
+      {tab === 'expenses' && <ExpensesScreen meta={meta} ym={ym} setYm={setYm} />}
+      {tab === 'income' && <IncomeScreen ym={ym} setYm={setYm} />}
+      {tab === 'plan' && <PlanScreen ym={ym} setYm={setYm} goSettings={() => { setBillsView('list'); setTab('bills'); }} />}
+      {tab === 'month' && <MonthScreen ym={ym} setYm={setYm} go={setTab} />}
+      {tab === 'bills' && <BillsScreen ym={ym} setYm={setYm} view={billsView} setView={setBillsView} />}
+      {tab === 'report' && <ReportScreen ym={ym} setYm={setYm} />}
+      {tab === 'year' && <YearScreen ym={ym} setYm={setYm} goReport={goReport} />}
+      {tab === 'loans' && <LoansScreen />}
+      {tab === 'settings' && <SettingsScreen meta={meta} reloadMeta={reloadMeta} />}
+      </div>
+      </div>
+      <nav className="nav"><div className="nav-inner">
+        {TABS.map(([id, ico, label]) => (
+          <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}><span className="ico">{ico}</span>{label}</button>
+        ))}
+      </div></nav>
+      {showMenu && (
+        <Modal title="More" onClose={() => setShowMenu(false)}>
+          <div className="list">
+            {MENU.map(([id, ico, label]) => (
+              <button key={id} className="menuitem" onClick={() => { setTab(id); setShowMenu(false); }}><span className="ava">{ico}</span>{label}</button>
+            ))}
+          </div>
+        </Modal>
+      )}
+      {showNotes && <Notifications onClose={() => setShowNotes(false)} onRead={() => setUnread(0)} />}
+      {toastMsg && (
+        <div className={'toast' + (toastMsg.err ? ' err' : '')}>{toastMsg.msg}
+          {toastMsg.action && <button className="toast-act" onClick={() => { const a = toastMsg.action; setToastMsg(null); a.fn(); }}>{toastMsg.action.label}</button>}
+        </div>
+      )}
+    </ToastCtx.Provider>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>

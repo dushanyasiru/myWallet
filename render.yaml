@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: wallet
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/ping
+    envVars:
+      - key: DB_URL
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: APP_ACCESS_KEY
+        sync: false
+      - key: APP_TIME_ZONE
+        value: Asia/Colombo
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_SA_JSON
+        sync: false
