@@ -21,8 +21,6 @@
 const { useState, useEffect, useRef, useContext, createContext, useCallback } = React;
 
 /* ============================== helpers ============================== */
-const KEY_STORE = 'wallet.accessKey';
-
 /* Keep the "Wallet YYYY-MM" report tabs of the Google Sheet up to date: a few seconds after any change,
    sync the months that were touched (debounced, so a burst of edits is one sync). */
 let currentYm = null;
@@ -57,16 +55,10 @@ async function flushSync() {
 
 async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {};
-  const key = localStorage.getItem(KEY_STORE);
-  if (key) headers['X-Access-Key'] = key;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch('/api' + path, {
     method, headers, body: form ? form : body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401) {
-    window.dispatchEvent(new Event('wallet-auth'));
-    throw new Error('Access key required');
-  }
   const text = await res.text();
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
@@ -76,10 +68,7 @@ async function api(path, { method = 'GET', body, form } = {}) {
 }
 
 async function download(path, filename) {
-  const headers = {};
-  const key = localStorage.getItem(KEY_STORE);
-  if (key) headers['X-Access-Key'] = key;
-  const res = await fetch('/api' + path, { headers });
+  const res = await fetch('/api' + path);
   if (!res.ok) throw new Error('Export failed');
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement('a');
@@ -1322,7 +1311,6 @@ function SettingsScreen({ meta, reloadMeta }) {
   const [file, setFile] = useState(null);
   const [edit, setEdit] = useState(null);
   const [result, setResult] = useState(null);
-  const [key, setKey] = useState(localStorage.getItem(KEY_STORE) || '');
   const num = (v) => (v === '' || v === null || v === undefined ? 0 : Number(v));
 
   async function doImport() {
@@ -1380,12 +1368,6 @@ function SettingsScreen({ meta, reloadMeta }) {
           {result.errors.length > 0 && <ul className="small neg">{result.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
         </div>}
       </div>
-      <div className="card">
-        <h2>Access key</h2>
-        <div className="small muted" style={{ marginBottom: 8 }}>Only needed if the server has APP_ACCESS_KEY set. Stored on this device.</div>
-        <div className="row"><input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Access key" />
-          <button className="btn sm" onClick={() => { key ? localStorage.setItem(KEY_STORE, key) : localStorage.removeItem(KEY_STORE); toast('Saved'); }}>Save</button></div>
-      </div>
     </div>
   );
 }
@@ -1436,8 +1418,6 @@ function App() {
   const [wake, setWake] = useState(0);
   const [startError, setStartError] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
-  const [needKey, setNeedKey] = useState(false);
-  const [keyInput, setKeyInput] = useState('');
   const [showNotes, setShowNotes] = useState(false);
   const [unread, setUnread] = useState(0);
 
@@ -1457,35 +1437,19 @@ function App() {
     setMeta({ pots, cats });
   }, []);
 
-  useEffect(() => {
-    const onAuth = () => setNeedKey(true);
-    window.addEventListener('wallet-auth', onAuth);
-    return () => window.removeEventListener('wallet-auth', onAuth);
-  }, []);
-
   // the free host sleeps: keep retrying until the server answers
   useEffect(() => {
-    if (meta || needKey) return;
+    if (meta) return;
     let live = true;
     reloadMeta().then(() => setStartError(null)).catch((e) => { if (live) { setStartError(e.message); setTimeout(() => setWake((w) => w + 1), 4000); } });
     return () => { live = false; };
-  }, [wake, needKey]);
+  }, [wake]);
 
   const refreshUnread = useCallback(() => {
     api('/notifications').then((l) => setUnread(l.filter((x) => !x.readAt).length)).catch(() => {});
   }, []);
   useEffect(() => { if (meta) refreshUnread(); }, [!!meta]);
 
-  if (needKey) {
-    return (
-      <Modal title="Access key needed">
-        <div className="stack">
-          <input type="password" placeholder="Access key" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} />
-          <button className="btn big" onClick={() => { localStorage.setItem(KEY_STORE, keyInput); location.reload(); }}>Continue</button>
-        </div>
-      </Modal>
-    );
-  }
   if (!meta) return <div className="splash"><div style={{ fontSize: 40 }}>👛</div><h2>Wallet</h2><p>{startError ? <span className="neg">{startError}</span> : <>Opening your sheet…<br />The first start can take a few seconds.</>}</p></div>;
 
   const goReport = (m) => { setYm(m); setTab('report'); };

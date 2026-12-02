@@ -43,7 +43,6 @@ node --test "test/*.test.js"          # tests (use an in-memory fake of the Goog
 |---|---|
 | `GOOGLE_SHEET_ID` | the sheet link or its id |
 | `GOOGLE_SA_JSON` | the **whole contents** of the service-account JSON key |
-| `APP_ACCESS_KEY` | a long random string. **Set this**: there is no login, so without it anyone with the URL can use the app |
 | `APP_TIME_ZONE` | `Asia/Colombo` (decides "today" and the month-end job) |
 | `CRON_SECRET` | optional; if set, only Vercel's cron can call `/api/cron/month-end` |
 
@@ -62,8 +61,8 @@ node --test "test/*.test.js"          # tests (use an in-memory fake of the Goog
 
 ## Security
 
-Without `APP_ACCESS_KEY`, anyone who knows the URL can read and change your finances. It is a shared key (compared in constant time),
-not per-user accounts. The app asks for it once and remembers it on the device. Never commit the service-account key; it can edit every sheet shared with it.
+There is **no login**: anyone who knows the URL can read and change your finances, so keep the URL private (don't post screenshots of the address bar).
+Never commit the service-account key; it can edit every sheet shared with it.
 
 ## Rules the server enforces
 

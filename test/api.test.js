@@ -68,18 +68,14 @@ test('deleting a pot that holds expenses hides it instead; an unused pot is remo
   assert.equal((await a.call('GET', '/pots')).json.some((p) => p.name === 'Temp'), false);
 });
 
-test('access key: required for /api when set, never for ping', async () => {
-  const a = makeApp({ env: { APP_ACCESS_KEY: 's3cret' } });
+test('no login: the API answers without any key', async () => {
+  const a = makeApp();
   assert.equal((await a.call('GET', '/ping')).status, 200);
-  assert.equal((await a.call('GET', '/pots')).status, 401);
-  assert.equal((await a.call('GET', '/pots', { headers: { 'x-access-key': 'wrong' } })).status, 401);
-  assert.equal((await a.call('GET', '/pots', { headers: { 'x-access-key': 's3cret' } })).status, 200);
-  const open = makeApp();
-  assert.equal((await open.call('GET', '/pots')).status, 200);
+  assert.equal((await a.call('GET', '/pots')).status, 200);
 });
 
 test('cron endpoint needs the cron secret when one is set', async () => {
-  const a = makeApp({ env: { CRON_SECRET: 'abc', APP_ACCESS_KEY: 'k' } });
+  const a = makeApp({ env: { CRON_SECRET: 'abc' } });
   assert.equal((await a.call('GET', '/cron/month-end')).status, 401);
   assert.equal((await a.call('GET', '/cron/month-end', { headers: { authorization: 'Bearer abc' } })).status, 200);
 });
