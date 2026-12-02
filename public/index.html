@@ -449,10 +449,10 @@ function SavingsCard({ ym, onChanged }) {
 }
 
 /* ============================== EXPENSES ============================== */
-function ExpensesScreen({ meta, ym, setYm }) {
+function ExpensesScreen({ meta, ym, setYm, tick }) {
   const toast = useToast();
-  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym]);
-  const [list, reloadList] = useLoad(() => api('/expenses?ym=' + ym), [ym]);
+  const [rep, reloadRep] = useLoad(() => api('/reports/month?ym=' + ym), [ym, tick]);
+  const [list, reloadList] = useLoad(() => api('/expenses?ym=' + ym), [ym, tick]);
   const [editing, setEditing] = useState(null);
   const [potFilter, setPotFilter] = useState(null);
   const refresh = () => { reloadRep(); reloadList(); };
@@ -1540,6 +1540,8 @@ function App() {
   const [tab, setTab] = useState('expenses');
   const [billsView, setBillsView] = useState('month');
   const [showMenu, setShowMenu] = useState(false);
+  const [quick, setQuick] = useState(false);   // one-tap "add expense" sheet
+  const [tick, setTick] = useState(0);         // bumps after a quick add so the Expenses screen reloads
   const [ym, setYm] = useState(thisMonth());
   const [meta, setMeta] = useState(null);
   const [wake, setWake] = useState(0);
@@ -1610,7 +1612,7 @@ function App() {
           <button className="bell mobile-only" onClick={() => setShowMenu(true)} aria-label="Menu"><Icon name="menu" /></button>
         </div>
       </div>
-      {tab === 'expenses' && <ExpensesScreen meta={meta} ym={ym} setYm={setYm} />}
+      {tab === 'expenses' && <ExpensesScreen meta={meta} ym={ym} setYm={setYm} tick={tick} />}
       {tab === 'income' && <IncomeScreen ym={ym} setYm={setYm} />}
       {tab === 'plan' && <PlanScreen ym={ym} setYm={setYm} goSettings={() => { setBillsView('list'); setTab('bills'); }} />}
       {tab === 'month' && <MonthScreen ym={ym} setYm={setYm} go={setTab} />}
@@ -1626,7 +1628,12 @@ function App() {
           <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}><span className="ico"><Icon name={ICON_OF[id]} size={22} /></span>{label}</button>
         ))}
       </div></nav>
-      {tab !== 'expenses' && <button className="fab" onClick={() => setTab('expenses')} aria-label="Add expense"><Icon name="plus" size={26} /></button>}
+      <button className="fab" onClick={() => setQuick(true)} aria-label="Add expense"><Icon name="plus" size={26} /></button>
+      {quick && (
+        <Modal title="Add expense" onClose={() => setQuick(false)}>
+          <ExpenseForm meta={meta} onSaved={() => { setQuick(false); setTick((t) => t + 1); }} />
+        </Modal>
+      )}
       {showMenu && (
         <Modal title="More" onClose={() => setShowMenu(false)}>
           <div className="list">

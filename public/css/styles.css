@@ -348,7 +348,7 @@ body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; 
   background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 14px 30px color-mix(in srgb, var(--accent2) 45%, transparent);
   display: grid; place-items: center; z-index: 25; cursor: pointer; animation: pop .45s cubic-bezier(.2,.8,.2,1) both; transition: transform .15s; }
 .fab:active { transform: scale(.9); }
-@media (min-width: 900px) { .fab { display: none; } }
+@media (min-width: 900px) { .fab { bottom: 32px; right: 36px; width: 64px; height: 64px; } }
 
 /* cards, progress, banners */
 .card { transition: box-shadow .25s ease; }
