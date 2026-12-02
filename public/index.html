@@ -23,6 +23,38 @@ const { useState, useEffect, useRef, useContext, createContext, useCallback } = 
 /* ============================== helpers ============================== */
 const KEY_STORE = 'wallet.accessKey';
 
+/* Keep the "Wallet YYYY-MM" report tabs of the Google Sheet up to date: a few seconds after any change,
+   sync the months that were touched (debounced, so a burst of edits is one sync). */
+let currentYm = null;
+const dirtyMonths = new Set();
+let syncTimer = null;
+let sheetReady = null;
+function markDirty(method, path, body) {
+  if (localStorage.getItem('wallet.autoSync') === 'off') return;
+  if (/^\/(sheets|notifications|loans|import)/.test(path)) return;
+  const q = /ym=(\d{4}-\d{2})/.exec(path);
+  if (body && typeof body.date === 'string') dirtyMonths.add(body.date.slice(0, 7));
+  if (body && typeof body.month === 'string') dirtyMonths.add(body.month);
+  if (q) dirtyMonths.add(q[1]);
+  if (currentYm) dirtyMonths.add(currentYm); // the month on screen (covers deletes and edits that move a date)
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(flushSync, 3000);
+}
+async function flushSync() {
+  if (!dirtyMonths.size) return;
+  const months = [...dirtyMonths];
+  dirtyMonths.clear();
+  try {
+    if (sheetReady === null) { const s = await api('/sheets/status'); sheetReady = !!(s && s.configured); }
+    if (!sheetReady) return;
+    for (const m of months) await api('/sheets/sync?ym=' + m, { method: 'POST' });
+    window.dispatchEvent(new CustomEvent('wallet-synced'));
+  } catch (e) {
+    months.forEach((m) => dirtyMonths.add(m));
+    window.dispatchEvent(new CustomEvent('wallet-sync-error', { detail: e.message }));
+  }
+}
+
 async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {};
   const key = localStorage.getItem(KEY_STORE);
@@ -39,6 +71,7 @@ async function api(path, { method = 'GET', body, form } = {}) {
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
   if (!res.ok) throw new Error((data && data.error) || 'Request failed (' + res.status + ')');
+  if (method !== 'GET') markDirty(method, path, body);
   return data;
 }
 
@@ -1235,6 +1268,8 @@ function SheetSettings() {
         <SheetSync qs={'ym=' + thisMonth()} label={monthLabel(thisMonth())} />
         <SheetSync qs={'y=' + year} label={'all of ' + year} />
       </>}
+      {s.configured && <label className="row small" style={{ gap: 8 }}><input type="checkbox" defaultChecked={localStorage.getItem('wallet.autoSync') !== 'off'}
+        onChange={(e) => localStorage.setItem('wallet.autoSync', e.target.checked ? 'on' : 'off')} /> Update the report tabs automatically after every change (this device)</label>}
       <div className="small muted">Your data itself is stored in this sheet, in tabs named “db_…”: please don’t rename, reorder or delete those tabs or their columns. The report copies are written to tabs named “Wallet YYYY-MM”, one way only. Your other tabs are never touched.</div>
       <details>
         <summary style={{ cursor: 'pointer', fontWeight: 600 }}>How to set it up</summary>
@@ -1406,7 +1441,16 @@ function App() {
   const [showNotes, setShowNotes] = useState(false);
   const [unread, setUnread] = useState(0);
 
+  useEffect(() => { currentYm = ym; }, [ym]);
   const notify = useCallback((msg, err, action) => { setToastMsg({ msg, err, action }); clearTimeout(window.__t); window.__t = setTimeout(() => setToastMsg(null), action ? 7000 : 2600); }, []);
+
+  useEffect(() => {
+    const ok = () => notify('✓ Google Sheet report updated');
+    const err = (e) => notify('Sheet report not updated: ' + e.detail, true);
+    window.addEventListener('wallet-synced', ok);
+    window.addEventListener('wallet-sync-error', err);
+    return () => { window.removeEventListener('wallet-synced', ok); window.removeEventListener('wallet-sync-error', err); };
+  }, [notify]);
 
   const reloadMeta = useCallback(async () => {
     const [pots, cats] = await Promise.all([api('/pots'), api('/categories')]);
