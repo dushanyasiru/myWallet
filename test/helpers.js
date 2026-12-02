@@ -74,12 +74,12 @@ function serviceAccountEnv() {
 }
 
 /** Build an app. `fake` = use the fake Google Sheet as storage; otherwise plain memory. */
-function makeApp({ today = '2026-11-15', env = {}, fake = null } = {}) {
+function makeApp({ today = '2026-11-15', env = {}, fake = null, cycleDay = 1 } = {}) {
   const clock = { today: () => today };
   const gEnv = fake ? serviceAccountEnv() : {};
   const google = new GoogleClient({ env: gEnv, fetchImpl: fake ? fake.fetchImpl : async () => { throw new Error('no network in tests'); } });
   const backend = fake ? new SheetsBackend(google) : new MemoryBackend();
-  const services = createServices({ backend, clock, google });
+  const services = createServices({ backend, clock, google, defaultCycleDay: cycleDay });
   const api = createApi({ services, env, clock });
   const call = async (method, path, { body, query = '', headers = {}, raw, contentType } = {}) => {
     const hdrs = { ...headers };

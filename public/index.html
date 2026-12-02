@@ -32,7 +32,7 @@ function markDirty(method, path, body) {
   if (localStorage.getItem('wallet.autoSync') === 'off') return;
   if (/^\/(sheets|notifications|loans|import)/.test(path)) return;
   const q = /ym=(\d{4}-\d{2})/.exec(path);
-  if (body && typeof body.date === 'string') dirtyMonths.add(body.date.slice(0, 7));
+  if (body && typeof body.date === 'string') dirtyMonths.add(monthKeyOf(body.date));
   if (body && typeof body.month === 'string') dirtyMonths.add(body.month);
   if (q) dirtyMonths.add(q[1]);
   if (currentYm) dirtyMonths.add(currentYm); // the month on screen (covers deletes and edits that move a date)
@@ -86,12 +86,21 @@ const rs = (v) => {
 };
 const pad = (n) => String(n).padStart(2, '0');
 const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
-const thisMonth = () => todayStr().slice(0, 7);
+/* A "month" is a pay cycle starting on the salary day (CYCLE.day, set from /api/settings). With day 25, 2026-11 = 25 Nov – 24 Dec. */
+const CYCLE = { day: 25 };
+const monthKeyOf = (date) => { const ym = date.slice(0, 7); return Number(date.slice(8, 10)) >= CYCLE.day ? ym : shiftMonth(ym, -1); };
+const cycleStart = (ym) => ym + '-' + pad(CYCLE.day);
+const cycleEnd = (ym) => {
+  if (CYCLE.day <= 1) { const [y, m] = ym.split('-').map(Number); return ym + '-' + pad(new Date(y, m, 0).getDate()); }
+  return shiftMonth(ym, 1) + '-' + pad(CYCLE.day - 1);
+};
+const cycleLabel = (ym) => CYCLE.day <= 1 ? '' : dayLabel(cycleStart(ym)) + ' – ' + dayLabel(cycleEnd(ym));
+const thisMonth = () => monthKeyOf(todayStr());
 const shiftMonth = (ym, d) => { const [y, m] = ym.split('-').map(Number); const dt = new Date(y, m - 1 + d, 1); return dt.getFullYear() + '-' + pad(dt.getMonth() + 1); };
 const monthLabel = (ym) => { const [y, m] = ym.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }); };
 const shortMonth = (ym) => new Date(Number(ym.slice(0, 4)), Number(ym.slice(5)) - 1, 1).toLocaleDateString('en-GB', { month: 'short' });
 const dayLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-const defaultDateFor = (ym) => (ym === thisMonth() ? todayStr() : ym + '-01');
+const defaultDateFor = (ym) => (ym === thisMonth() ? todayStr() : cycleStart(ym));
 
 const ToastCtx = createContext(() => {});
 const useToast = () => useContext(ToastCtx);
@@ -152,6 +161,7 @@ function MonthPicker({ ym, setYm }) {
       <button aria-label="Previous month" onClick={() => setYm(shiftMonth(ym, -1))}><Icon name="left" /></button>
       <div className="monthlabel">
         <b>{monthLabel(ym)}</b>
+        {CYCLE.day > 1 && <small>{cycleLabel(ym)}</small>}
         {ym === thisMonth() ? <small>This month</small> : <button className="link" onClick={() => setYm(thisMonth())}>Back to this month</button>}
       </div>
       <button aria-label="Next month" onClick={() => setYm(shiftMonth(ym, 1))}><Icon name="right" /></button>
@@ -1270,7 +1280,7 @@ function SheetSync({ qs, label }) {
 function SheetSettings() {
   const [st] = useLoad(() => api('/sheets/status'), []);
   const s = st.data;
-  const year = new Date().getFullYear();
+  const year = Number(thisMonth().slice(0, 4));
   if (!s) return <Status state={st} />;
   return (
     <div className="stack">
@@ -1343,8 +1353,27 @@ function SettingsScreen({ meta, reloadMeta }) {
     try { setResult(await api('/import', { method: 'POST', form })); reloadMeta(); setFile(null); }
     catch (e) { toast(e.message, true); }
   }
+  const [day, setDay] = useState(String(CYCLE.day));
+  async function saveDay() {
+    try {
+      const st = await api('/settings', { method: 'PUT', body: { cycleDay: Number(day) } });
+      CYCLE.day = st.cycleDay;
+      toast('✓ Salary day saved. Reloading…');
+      setTimeout(() => location.reload(), 600);
+    } catch (e) { toast(e.message, true); }
+  }
   return (
     <div className="screen">
+      <div className="card">
+        <h2>Salary day</h2>
+        <div className="small muted" style={{ marginBottom: 8 }}>Your “month” starts on this day. With day 25, <b>November</b> = 25 Nov – 24 Dec, so an expense on 2 Dec counts in November. Use 1 for plain calendar months. Existing entries are not changed, they are simply counted by their date.</div>
+        <div className="row" style={{ gap: 8 }}>
+          <select value={day} onChange={(e) => setDay(e.target.value)} style={{ maxWidth: 140 }}>
+            {Array.from({ length: 28 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n === 1 ? '1 (calendar month)' : 'Day ' + n}</option>)}
+          </select>
+          <button className="btn" disabled={Number(day) === CYCLE.day} onClick={saveDay}>Save</button>
+        </div>
+      </div>
       <div className="card">
         <div className="row between" style={{ marginBottom: 6 }}>
           <h2 style={{ margin: 0 }}>Budget pots</h2>
@@ -1462,8 +1491,9 @@ function App() {
   }, [notify]);
 
   const reloadMeta = useCallback(async () => {
-    const [pots, cats] = await Promise.all([api('/pots'), api('/categories')]);
-    setMeta({ pots, cats });
+    const [pots, cats, st] = await Promise.all([api('/pots'), api('/categories'), api('/settings')]);
+    if (st.cycleDay !== CYCLE.day) { CYCLE.day = st.cycleDay; setYm(thisMonth()); }
+    setMeta({ pots, cats, cycleDay: st.cycleDay });
   }, []);
 
   // the free host sleeps: keep retrying until the server answers
