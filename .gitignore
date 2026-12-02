@@ -7,3 +7,7 @@ application-secret.properties
 *.json.key
 service-account*.json
 *.log
+node_modules/
+.vercel/
+.env.local
+.env*.local

@@ -1,0 +1,11 @@
+{
+  "name": "wallet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Personal finance tracker (LKR) that stores its data in a Google Sheet",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node dev-server.js",
+    "test": "node --test test/*.test.js"
+  }
+}

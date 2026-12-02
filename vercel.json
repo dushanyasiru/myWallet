@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "public",
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api/handler" }],
+  "crons": [{ "path": "/api/cron/month-end", "schedule": "30 14 * * *" }],
+  "functions": { "api/handler.js": { "maxDuration": 30 } }
+}
