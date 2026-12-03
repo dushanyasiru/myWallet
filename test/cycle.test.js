@@ -89,3 +89,15 @@ test('balance: income - bills - savings, Peoples kept aside, the rest is the Com
   assert.equal(r.others[0].left, 60000);
   assert.deepEqual([r.commercial.available, r.commercial.left], [100000, 99800]);
 });
+
+test('safe to spend per day = Commercial left / days left in the cycle (today included)', async () => {
+  const a = await seeded({ today: '2026-12-15', cycleDay: 25 });   // 10 days left: Dec 15..Dec 24
+  await a.d.updatePot(a.peoples.id, { name: 'Peoples', defaultBudget: 60000 });
+  await a.d.updatePot(a.commercial.id, { name: 'Commercial', defaultBudget: 0 });
+  for (const t of await a.d.templates()) await a.d.deleteTemplate(t.id);
+  await a.d.createIncome({ date: '2026-11-25', type: 'SALARY', amount: 100000 });
+  const r = await a.reports.month('2026-11');
+  assert.equal(r.daysLeft, 10);
+  assert.equal(r.safePerDay, 4000);                                // (100000 - 60000) / 10
+  assert.equal((await a.reports.month('2026-10')).safePerDay, null);
+});

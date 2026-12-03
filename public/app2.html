@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4a3bf0">
+<title>Wallet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<script>try{var t=localStorage.getItem('wallet.theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="/css/app2.css">
+</head>
+<body>
+<div id="root"><div class="splash">Loading Wallet…</div></div>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js" crossorigin></script>
+
+<script type="text/babel" data-presets="react" id="app-src">
+const { useState, useEffect, useRef, useContext, createContext, useCallback } = React;
+
+/* ============================== helpers ============================== */
+/* keep the "Wallet YYYY-MM" report tabs of the Google Sheet up to date (debounced) */
+let currentYm = null;
+const dirtyMonths = new Set();
+let syncTimer = null;
+let sheetReady = null;
+function markDirty(method, path, body) {
+  if (localStorage.getItem('wallet.autoSync') === 'off') return;
+  if (/^\/(sheets|notifications|loans|import)/.test(path)) return;
+  const q = /ym=(\d{4}-\d{2})/.exec(path);
+  if (body && typeof body.date === 'string') dirtyMonths.add(monthKeyOf(body.date));
+  if (body && typeof body.month === 'string') dirtyMonths.add(body.month);
+  if (q) dirtyMonths.add(q[1]);
+  if (currentYm) dirtyMonths.add(currentYm);
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(flushSync, 3000);
+}
+async function flushSync() {
+  if (!dirtyMonths.size) return;
+  const months = [...dirtyMonths];
+  dirtyMonths.clear();
+  try {
+    if (sheetReady === null) { const s = await api('/sheets/status'); sheetReady = !!(s && s.configured); }
+    if (!sheetReady) return;
+    for (const m of months) await api('/sheets/sync?ym=' + m, { method: 'POST' });
+  } catch (e) { months.forEach((m) => dirtyMonths.add(m)); }
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch('/api' + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+  if (!res.ok) throw new Error((data && data.error) || 'Request failed (' + res.status + ')');
+  if (method !== 'GET') markDirty(method, path, body);
+  return data;
+}
+
+const rs = (v) => {
+  const n = Number(v || 0);
+  const s = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 });
+  return (n < 0 ? '-' : '') + 'Rs ' + s;
+};
+const pad = (n) => String(n).padStart(2, '0');
+const fmtDate = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const todayStr = () => fmtDate(new Date());
+const dayStr = (off) => { const d = new Date(); d.setDate(d.getDate() + off); return fmtDate(d); };
+const addDays = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return fmtDate(d); };
+const shiftMonth = (ym, d) => { const [y, m] = ym.split('-').map(Number); const dt = new Date(y, m - 1 + d, 1); return dt.getFullYear() + '-' + pad(dt.getMonth() + 1); };
+const monthLabel = (ym) => { const [y, m] = ym.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }); };
+const dayLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+
+/* a "month" is a pay cycle that starts on the salary day (CYCLE.day, loaded from /api/settings) */
+const CYCLE = { day: 25 };
+const monthKeyOf = (date) => { const ym = date.slice(0, 7); return Number(date.slice(8, 10)) >= CYCLE.day ? ym : shiftMonth(ym, -1); };
+const cycleStart = (ym) => ym + '-' + pad(CYCLE.day);
+const cycleEnd = (ym) => {
+  if (CYCLE.day <= 1) { const [y, m] = ym.split('-').map(Number); return ym + '-' + pad(new Date(y, m, 0).getDate()); }
+  return shiftMonth(ym, 1) + '-' + pad(CYCLE.day - 1);
+};
+const cycleLabel = (ym) => dayLabel(cycleStart(ym)) + ' – ' + dayLabel(cycleEnd(ym));
+const thisMonth = () => monthKeyOf(todayStr());
+const dayHeading = (d) => {
+  if (d === todayStr()) return 'Today';
+  if (d === dayStr(-1)) return 'Yesterday';
+  return new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+};
+
+const CAT_ICONS = [['transport', '🚗'], ['grocer', '🛒'], ['baby', '🍼'], ['eating', '🍔'], ['family', '🎁'], ['health', '💊'],
+  ['home', '🏠'], ['pet', '🐾'], ['personal', '👕'], ['outing', '🎬'], ['business', '📣']];
+const catIcon = (name) => { const n = (name || '').toLowerCase(); const f = CAT_ICONS.find(([k]) => n.includes(k)); return f ? f[1] : '🧾'; };
+const PALETTE = ['#5b4bff', '#9a5cf6', '#0fa971', '#f59e0b', '#ef4444', '#06b6d4', '#ec4899', '#84cc16'];
+
+const ToastCtx = createContext(() => {});
+const useToast = () => useContext(ToastCtx);
+
+function useLoad(fn, deps) {
+  const [state, setState] = useState({ data: null, error: null, loading: true });
+  useEffect(() => {
+    let live = true;
+    fn().then((data) => live && setState({ data, error: null, loading: false }))
+        .catch((e) => live && setState({ data: null, error: e.message, loading: false }));
+    return () => { live = false; };
+  }, deps);
+  return state;
+}
+
+/* ============================== icons ============================== */
+const ICONS = {
+  home: <path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" />,
+  bills: <><path d="M9 11l3 3 8-8" /><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9" /></>,
+  chart: <><path d="M18 20V10" /><path d="M12 20V4" /><path d="M6 20v-6" /></>,
+  more: <><circle cx="5" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="19" cy="12" r="1.6" /></>,
+  plus: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
+  down: <><path d="M12 5v14" /><path d="M5 12l7 7 7-7" /></>,
+  up: <><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></>,
+  save: <><path d="M19 7a7 7 0 0 0-13 3c-2 1-2 5 0 6v3h3v-2h6v2h3v-3c1-1 2-2 2-4 0-1-1-2-2-3z" /><path d="M15 10h.01" /></>,
+  left: <path d="M15 18l-6-6 6-6" />,
+  right: <path d="M9 18l6-6-6-6" />,
+  sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
+  moon: <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />,
+  search: <><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></>,
+  check: <path d="M5 12l5 5 9-10" />,
+  out: <><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></>,
+};
+function Icon({ name, size = 22 }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{ICONS[name]}</svg>;
+}
+
+/* ============================== building blocks ============================== */
+function Sheet({ title, onClose, children }) {
+  useEffect(() => {
+    const k = (e) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, []);
+  return (
+    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="sheet" role="dialog" aria-label={title}>
+        <div className="grip" />
+        <h3>{title}<button onClick={onClose}>Close</button></h3>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Ring({ pct, color, label }) {
+  const R = 28, C = 2 * Math.PI * R, p = Math.max(0, Math.min(1, pct));
+  return (
+    <div className="ring">
+      <svg width="66" height="66" viewBox="0 0 66 66">
+        <circle cx="33" cy="33" r={R} fill="none" stroke="var(--line)" strokeWidth="8" />
+        <circle cx="33" cy="33" r={R} fill="none" stroke={color} strokeWidth="8" strokeLinecap="round"
+          strokeDasharray={C} strokeDashoffset={C * (1 - p)} transform="rotate(-90 33 33)" style={{ transition: 'stroke-dashoffset .6s' }} />
+      </svg>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+/* swipe left to reveal Delete (touch); tap to open */
+function SwipeRow({ onDelete, onTap, children }) {
+  const [dx, setDx] = useState(0);
+  const [drag, setDrag] = useState(false);
+  const st = useRef({ x: 0, y: 0, base: 0, moved: false, open: false, lock: null });
+  const W = 88;
+  const start = (e) => { const t = e.touches[0]; st.current = { ...st.current, x: t.clientX, y: t.clientY, base: st.current.open ? -W : 0, moved: false, lock: null }; setDrag(true); };
+  const move = (e) => {
+    const s = st.current, t = e.touches[0];
+    const mx = t.clientX - s.x, my = t.clientY - s.y;
+    if (s.lock === null && (Math.abs(mx) > 6 || Math.abs(my) > 6)) s.lock = Math.abs(mx) > Math.abs(my) ? 'h' : 'v';
+    if (s.lock !== 'h') return;
+    s.moved = true;
+    setDx(Math.max(-W, Math.min(0, s.base + mx)));
+  };
+  const end = () => {
+    const s = st.current;
+    setDrag(false);
+    if (!s.moved) return;
+    s.open = dx < -W / 2;
+    setDx(s.open ? -W : 0);
+  };
+  const tap = () => {
+    if (st.current.moved) { st.current.moved = false; return; }
+    if (st.current.open) { st.current.open = false; setDx(0); return; }
+    onTap();
+  };
+  return (
+    <div className="swipe">
+      <button className="swipe-del" onClick={onDelete}>Delete</button>
+      <div className={'swipe-body' + (drag ? ' drag' : '')} style={{ transform: 'translateX(' + dx + 'px)' }}
+        onTouchStart={start} onTouchMove={move} onTouchEnd={end} onClick={tap} role="button" tabIndex={0}
+        onKeyDown={(e) => e.key === 'Enter' && onTap()}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function ExpenseRow({ e, onTap, onDelete }) {
+  return (
+    <SwipeRow onTap={onTap} onDelete={onDelete}>
+      <div className="emo">{catIcon(e.categoryName)}</div>
+      <div className="row-t"><b>{e.description}</b><small>{e.categoryName} · {e.potName}</small></div>
+      <div className="amt num">- {rs(e.amount)}</div>
+    </SwipeRow>
+  );
+}
+
+function groupByDay(items) {
+  const groups = [];
+  items.forEach((e) => { const g = groups[groups.length - 1]; if (g && g.date === e.date) g.items.push(e); else groups.push({ date: e.date, items: [e] }); });
+  return groups;
+}
+
+/* ============================== forms (bottom sheets) ============================== */
+function ExpenseSheet({ meta, initial, onDone, onClose }) {
+  const toast = useToast();
+  const pots = meta.pots.filter((p) => p.active || (initial && p.id === initial.potId));
+  const cats = meta.cats.filter((c) => c.active || (initial && c.id === initial.categoryId));
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : '');
+  const [desc, setDesc] = useState(initial ? initial.description : '');
+  const [date, setDate] = useState(initial ? initial.date : dayStr(0));
+  const [pickDate, setPickDate] = useState(false);
+  const [potId, setPotId] = useState(initial ? initial.potId : Number(localStorage.getItem('wallet.lastPot')) || (pots[0] && pots[0].id));
+  const [catId, setCatId] = useState(initial ? initial.categoryId : null);
+  const [suggested, setSuggested] = useState(null);
+  const [recent, setRecent] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const touched = useRef(!!initial);
+  const amtRef = useRef(null);
+
+  useEffect(() => { if (!initial && amtRef.current) amtRef.current.focus(); }, []);
+  useEffect(() => {
+    if (initial) return;
+    api('/expenses?recent=40').then((list) => {
+      const seen = new Set(); const out = [];
+      for (const e of list) { const k = e.description.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(e); } if (out.length >= 6) break; }
+      setRecent(out);
+    }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (touched.current || desc.trim().length < 3) { setSuggested(null); return; }
+    const t = setTimeout(() => {
+      api('/expenses/suggest?q=' + encodeURIComponent(desc)).then((s) => {
+        if (s && !touched.current) { setCatId(s.categoryId); setSuggested(s.categoryId); } else setSuggested(null);
+      }).catch(() => {});
+    }, 300);
+    return () => clearTimeout(t);
+  }, [desc]);
+
+  function repeat(e) {
+    setDesc(e.description); setCatId(e.categoryId); setPotId(e.potId); setAmount(String(e.amount));
+    touched.current = true; setSuggested(null);
+    if (amtRef.current) { amtRef.current.focus(); amtRef.current.select(); }
+  }
+  async function save() {
+    const n = Number(amount);
+    if (!amount || isNaN(n) || n <= 0) { toast('Enter an amount', true); return; }
+    if (!potId) return toast('Pick a pot', true);
+    let cid = catId;
+    if (!cid) { const other = cats.find((c) => c.name.toLowerCase() === 'other'); cid = other ? other.id : cats[0] && cats[0].id; }
+    if (!cid) return toast('Pick a category', true);
+    const catName = (cats.find((c) => c.id === cid) || {}).name || 'Expense';
+    setBusy(true);
+    try {
+      const body = { date, description: desc.trim() || catName, amount: n, potId, categoryId: cid };
+      if (initial) await api('/expenses/' + initial.id, { method: 'PUT', body });
+      else await api('/expenses', { method: 'POST', body });
+      localStorage.setItem('wallet.lastPot', String(potId));
+      toast(initial ? 'Updated' : '✓ Saved ' + rs(n) + ' · ' + catName);
+      onDone();
+    } catch (e) { toast(e.message, true); setBusy(false); }
+  }
+  async function remove() {
+    try { await api('/expenses/' + initial.id, { method: 'DELETE' }); toast('Deleted'); onDone(); } catch (e) { toast(e.message, true); }
+  }
+  const valid = Number(amount) > 0;
+  const custom = pickDate || (date !== dayStr(0) && date !== dayStr(-1));
+  return (
+    <Sheet title={initial ? 'Edit expense' : 'Add expense'} onClose={onClose}>
+      <div className="amountbox">
+        <span>Rs</span>
+        <input ref={amtRef} type="number" inputMode="decimal" min="0" step="0.01" placeholder="0" value={amount}
+          onChange={(e) => setAmount(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && save()} />
+      </div>
+      {!initial && recent.length > 0 && (
+        <div className="scrollrow">
+          {recent.map((e) => <button key={e.id} className="chip" onClick={() => repeat(e)}>↻ {e.description} · {rs(e.amount)}</button>)}
+        </div>
+      )}
+      <input className="f" type="text" placeholder="What was it? (optional)" value={desc} onChange={(e) => setDesc(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && save()} />
+      <div className="cats">
+        {cats.map((c) => (
+          <button key={c.id} className={'cat' + (catId === c.id ? ' on' : '')} onClick={() => { touched.current = true; setCatId(c.id); setSuggested(null); }}>
+            <span className="e">{catIcon(c.name)}</span>{c.name}{suggested === c.id && catId === c.id ? ' ✦' : ''}
+          </button>
+        ))}
+      </div>
+      {pots.length > 1 && <>
+        <div className="label">Pot</div>
+        <div className="seg">{pots.map((p) => <button key={p.id} className={potId === p.id ? 'on' : ''} onClick={() => setPotId(p.id)}>{p.name}</button>)}</div>
+      </>}
+      <div className="label">Date</div>
+      <div className="scrollrow">
+        <button className={'chip' + (date === dayStr(0) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(0)); setPickDate(false); }}>Today</button>
+        <button className={'chip' + (date === dayStr(-1) && !pickDate ? ' on' : '')} onClick={() => { setDate(dayStr(-1)); setPickDate(false); }}>Yesterday</button>
+        <button className={'chip' + (custom ? ' on' : '')} onClick={() => setPickDate(true)}>{custom && date !== dayStr(0) && date !== dayStr(-1) ? dayLabel(date) : 'Other date'}</button>
+      </div>
+      {custom && <input className="f" type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ marginTop: 6 }} />}
+      <button className="cta" disabled={busy || !valid} onClick={save}>{initial ? 'Save changes' : valid ? 'Save ' + rs(Number(amount)) : 'Enter an amount'}</button>
+      {initial && <button className="cta danger" onClick={remove}>Delete expense</button>}
+    </Sheet>
+  );
+}
+
+function IncomeSheet({ onDone, onClose }) {
+  const toast = useToast();
+  const [type, setType] = useState('SALARY');
+  const [amount, setAmount] = useState('');
+  const [source, setSource] = useState('');
+  const [date, setDate] = useState(dayStr(0));
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    if (!(Number(amount) > 0)) return toast('Enter an amount', true);
+    setBusy(true);
+    try { await api('/income', { method: 'POST', body: { date, type, source, amount: Number(amount) } }); toast('✓ Income added'); onDone(); }
+    catch (e) { toast(e.message, true); setBusy(false); }
+  }
+  return (
+    <Sheet title="Add income" onClose={onClose}>
+      <div className="amountbox"><span>Rs</span><input type="number" inputMode="decimal" placeholder="0" autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+      <div className="seg"><button className={type === 'SALARY' ? 'on' : ''} onClick={() => setType('SALARY')}>Salary</button><button className={type === 'OTHER' ? 'on' : ''} onClick={() => setType('OTHER')}>Other income</button></div>
+      <div className="label">Source (optional)</div>
+      <input className="f" value={source} onChange={(e) => setSource(e.target.value)} placeholder={type === 'SALARY' ? 'Salary' : 'e.g. Freelance'} />
+      <div className="label">Date</div>
+      <input className="f" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+      <button className="cta" disabled={busy || !(Number(amount) > 0)} onClick={save}>Add income</button>
+    </Sheet>
+  );
+}
+
+function SavingSheet({ ym, onDone, onClose }) {
+  const toast = useToast();
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    if (!(Number(amount) > 0)) return toast('Enter an amount', true);
+    setBusy(true);
+    try { await api('/savings', { method: 'POST', body: { month: ym, amount: Number(amount), note } }); toast('✓ Saved'); onDone(); }
+    catch (e) { toast(e.message, true); setBusy(false); }
+  }
+  return (
+    <Sheet title={'Add savings · ' + monthLabel(ym)} onClose={onClose}>
+      <div className="amountbox"><span>Rs</span><input type="number" inputMode="decimal" placeholder="0" autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+      <div className="label">Note (optional)</div>
+      <input className="f" value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Emergency fund" />
+      <button className="cta" disabled={busy || !(Number(amount) > 0)} onClick={save}>Save to savings</button>
+    </Sheet>
+  );
+}
+
+function BillSheet({ ym, bill, onDone, onClose }) {
+  const toast = useToast();
+  const [name, setName] = useState(bill ? bill.name : '');
+  const [amount, setAmount] = useState(bill ? String(bill.amount) : '');
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    if (!bill && !name.trim()) return toast('Enter a name', true);
+    if (amount === '' || isNaN(Number(amount))) return toast('Enter an amount', true);
+    setBusy(true);
+    try {
+      if (bill) await api('/bills/' + bill.id, { method: 'PUT', body: { name, amount: Number(amount) } });
+      else await api('/bills', { method: 'POST', body: { month: ym, name, amount: Number(amount) } });
+      onDone();
+    } catch (e) { toast(e.message, true); setBusy(false); }
+  }
+  async function remove() {
+    try { await api('/bills/' + bill.id, { method: 'DELETE' }); onDone(); } catch (e) { toast(e.message, true); }
+  }
+  return (
+    <Sheet title={bill ? 'Edit bill' : 'Add one-off bill'} onClose={onClose}>
+      <div className="label">Name</div>
+      <input className="f" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Sofa" />
+      <div className="amountbox"><span>Rs</span><input type="number" inputMode="decimal" placeholder="0" value={amount} onChange={(e) => setAmount(e.target.value)} /></div>
+      <button className="cta" disabled={busy} onClick={save}>{bill ? 'Save changes' : 'Add bill'}</button>
+      {bill && <button className="cta danger" onClick={remove}>Remove from this month</button>}
+    </Sheet>
+  );
+}
+
+/* ============================== screens ============================== */
+function CycleBar({ ym, setYm }) {
+  return (
+    <div className="cyc fade">
+      <button onClick={() => setYm(shiftMonth(ym, -1))} aria-label="Previous"><Icon name="left" size={20} /></button>
+      <div>
+        <b>{monthLabel(ym)}</b>
+        <small>{cycleLabel(ym)}{ym === thisMonth() ? ' · now' : ''}</small>
+      </div>
+      <button onClick={() => setYm(shiftMonth(ym, 1))} aria-label="Next"><Icon name="right" size={20} /></button>
+    </div>
+  );
+}
+
+function Pots({ r }) {
+  const a = r.accounts;
+  const cards = [];
+  if (a.commercial) cards.push({ key: 'c', name: a.commercial.name, total: Number(a.commercial.available), spent: Number(a.commercial.spent), left: Number(a.commercial.left) });
+  a.others.forEach((o) => cards.push({ key: o.name, name: o.name, total: Number(o.kept), spent: Number(o.spent), left: Number(o.left) }));
+  return (
+    <div className="pots">
+      {cards.map((c, i) => {
+        const pct = c.total > 0 ? c.spent / c.total : (c.spent > 0 ? 1 : 0);
+        const over = c.left < 0;
+        const color = over ? 'var(--bad)' : pct > 0.8 ? 'var(--warn)' : PALETTE[i % PALETTE.length];
+        return (
+          <div className="pot" key={c.key}>
+            <Ring pct={pct} color={color} label={Math.round(pct * 100) + '%'} />
+            <div className="t">
+              <small>{c.name}</small>
+              <b className={'num' + (over ? ' neg' : '')}>{rs(c.left)}</b>
+              <em className="muted">left of {rs(c.total)}</em>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function HomeScreen({ ym, setYm, tick, openSheet, go, bump }) {
+  const toast = useToast();
+  const rep = useLoad(() => api('/reports/month?ym=' + ym), [ym, tick]);
+  const lst = useLoad(() => api('/expenses?ym=' + ym), [ym, tick]);
+  const [q, setQ] = useState('');
+  const [all, setAll] = useState(false);
+  const r = rep.data;
+
+  async function del(e) {
+    try {
+      await api('/expenses/' + e.id, { method: 'DELETE' });
+      bump();
+      toast('Deleted ' + e.description, false, { label: 'Undo', fn: async () => {
+        try { await api('/expenses', { method: 'POST', body: { date: e.date, description: e.description, amount: e.amount, potId: e.potId, categoryId: e.categoryId } }); bump(); }
+        catch (x) { toast(x.message, true); }
+      } });
+    } catch (x) { toast(x.message, true); }
+  }
+  const needle = q.trim().toLowerCase();
+  const items = (lst.data || []).filter((e) => !needle || (e.description + ' ' + e.categoryName + ' ' + e.potName).toLowerCase().includes(needle)).slice().reverse();
+  const shown = all || needle ? items : items.slice(0, 12);
+  const groups = groupByDay(shown);
+
+  return (
+    <div>
+      <CycleBar ym={ym} setYm={setYm} />
+      <div className="cols"><div className="col">
+      {!r ? <div className="skel" style={{ height: 210 }} /> : (
+        <div className="hero">
+          <div className="lbl">Money left this cycle</div>
+          <div className={'big num' + (Number(r.moneyLeft) < 0 ? ' bad' : '')}>{rs(r.moneyLeft)}</div>
+          {r.safePerDay !== null && r.safePerDay !== undefined && (
+            <div className="safe">Safe to spend <b className="num">{rs(r.safePerDay)}</b> / day · {r.daysLeft} day{r.daysLeft === 1 ? '' : 's'} left</div>
+          )}
+          <div className="stats">
+            <div><small>Income</small><b className="num">{rs(r.income)}</b></div>
+            <div><small>Fixed bills</small><b className="num">{rs(r.billsTotal)}</b></div>
+            <div><small>Spent</small><b className="num">{rs(r.spending)}</b></div>
+          </div>
+        </div>
+      )}
+
+      <div className="quick">
+        <button onClick={() => openSheet({ kind: 'expense' })}><span className="ic main"><Icon name="up" /></span>Expense</button>
+        <button onClick={() => openSheet({ kind: 'income' })}><span className="ic"><Icon name="down" /></span>Income</button>
+        <button onClick={() => openSheet({ kind: 'saving' })}><span className="ic"><Icon name="save" /></span>Savings</button>
+        <button onClick={() => go('bills')}><span className="ic"><Icon name="bills" /></span>Bills</button>
+      </div>
+
+      <div className="sec"><h2>Accounts</h2><small>{r ? 'After bills & savings: ' + rs(r.accounts.afterSavings) : ''}</small></div>
+      {r ? <Pots r={r} /> : <div className="skel" />}
+      </div><div className="col">
+
+      <div className="sec"><h2>Recent activity</h2><small>{lst.data ? lst.data.length + ' this cycle' : ''}</small></div>
+      <div className="search"><Icon name="search" size={18} /><input placeholder="Search expenses" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+      <div className="card">
+        {lst.loading && !lst.data && <div className="skel" style={{ margin: 12 }} />}
+        {lst.data && items.length === 0 && <div className="empty"><div>🧾</div>{needle ? 'Nothing matches' : 'No expenses yet. Tap the + button.'}</div>}
+        {groups.map((g) => (
+          <div key={g.date}>
+            <div className="day"><span>{dayHeading(g.date)}</span><span className="num">{rs(g.items.reduce((s, e) => s + Number(e.amount), 0))}</span></div>
+            {g.items.map((e) => <ExpenseRow key={e.id} e={e} onTap={() => openSheet({ kind: 'expense', item: e })} onDelete={() => del(e)} />)}
+          </div>
+        ))}
+        {!all && !needle && items.length > 12 && <button className="mrow" style={{ justifyContent: 'center', color: 'var(--brand)', fontWeight: 700 }} onClick={() => setAll(true)}>Show all {items.length}</button>}
+      </div>
+      </div></div>
+    </div>
+  );
+}
+
+function BillsScreen({ ym, setYm, tick, openSheet, bump }) {
+  const toast = useToast();
+  const lst = useLoad(() => api('/bills?ym=' + ym), [ym, tick]);
+  const bills = lst.data || [];
+  const total = bills.reduce((s, b) => s + Number(b.amount), 0);
+  const paid = bills.filter((b) => b.status === 'PAID').reduce((s, b) => s + Number(b.amount), 0);
+  async function toggle(b) {
+    try { await api('/bills/' + b.id, { method: 'PUT', body: { status: b.status === 'PAID' ? 'PENDING' : 'PAID' } }); bump(); }
+    catch (e) { toast(e.message, true); }
+  }
+  return (
+    <div>
+      <CycleBar ym={ym} setYm={setYm} />
+      <div className="cols"><div className="col">
+      <div className="hero">
+        <div className="lbl">Fixed bills this cycle</div>
+        <div className="big num">{rs(total)}</div>
+        <div className="safe"><b className="num">{rs(paid)}</b> paid · <b className="num">{rs(total - paid)}</b> pending</div>
+        <div className="billbar"><i style={{ width: (total ? (paid / total) * 100 : 0) + '%' }} /></div>
+      </div>
+      </div><div className="col">
+      <div className="sec"><h2>Bills</h2><button className="act" onClick={() => openSheet({ kind: 'bill', item: null })}>+ One-off bill</button></div>
+      <div className="card">
+        {lst.loading && !lst.data && <div className="skel" style={{ margin: 12 }} />}
+        {lst.data && bills.length === 0 && <div className="empty"><div>🧾</div>No bills for this cycle</div>}
+        {bills.map((b) => (
+          <div className="mrow" key={b.id}>
+            <button className={'tick' + (b.status === 'PAID' ? ' on' : '')} onClick={() => toggle(b)} aria-label="Mark paid"><Icon name="check" size={16} /></button>
+            <button className="row-t" style={{ textAlign: 'left' }} onClick={() => openSheet({ kind: 'bill', item: b })}>
+              <b>{b.name}</b>
+              <small>{b.status === 'PAID' ? <span className="tag ok">Paid{b.paidDate ? ' · ' + dayLabel(b.paidDate) : ''}</span> : <span className="tag">Pending</span>}</small>
+            </button>
+            <div className="amt num">{rs(b.amount)}</div>
+          </div>
+        ))}
+      </div>
+      </div></div>
+    </div>
+  );
+}
+
+function Donut({ parts, total }) {
+  const R = 46, C = 2 * Math.PI * R;
+  let off = 0;
+  return (
+    <svg width="132" height="132" viewBox="0 0 132 132" role="img" aria-label="Spending by category">
+      <circle cx="66" cy="66" r={R} fill="none" stroke="var(--line)" strokeWidth="18" />
+      {parts.map((p, i) => {
+        const len = (p.value / total) * C;
+        const el = <circle key={p.name} cx="66" cy="66" r={R} fill="none" stroke={p.color} strokeWidth="18" strokeDasharray={Math.max(0, len - 2) + ' ' + C} strokeDashoffset={-off} transform="rotate(-90 66 66)" />;
+        off += len;
+        return el;
+      })}
+      <text x="66" y="62" textAnchor="middle" fontSize="11" fill="var(--muted)" fontWeight="600">Spent</text>
+      <text x="66" y="80" textAnchor="middle" fontSize="15" fill="var(--text)" fontWeight="800">{rs(total)}</text>
+    </svg>
+  );
+}
+
+function DailyBars({ list, from, to }) {
+  const today = todayStr();
+  const end = to < today ? to : today < from ? from : today;
+  const days = [];
+  for (let d = from; d <= end && days.length < 40; d = addDays(d, 1)) days.push(d);
+  const sums = new Map();
+  list.forEach((e) => sums.set(e.date, (sums.get(e.date) || 0) + Number(e.amount)));
+  const vals = days.map((d) => sums.get(d) || 0);
+  const max = Math.max(1, ...vals);
+  const W = 360, H = 120, gw = W / Math.max(1, days.length), bw = Math.max(2, gw - 3);
+  return (
+    <svg viewBox={'0 0 ' + W + ' ' + (H + 18)} width="100%" role="img" aria-label="Daily spending">
+      {days.map((d, i) => {
+        const h = Math.max(vals[i] > 0 ? 3 : 0, (vals[i] / max) * H);
+        return <rect key={d} x={i * gw + 1} y={H - h} width={bw} height={h} rx="3" fill={d === today ? 'var(--brand2)' : 'var(--brand)'} opacity={vals[i] ? 1 : 0.15} />;
+      })}
+      <line x1="0" x2={W} y1={H} y2={H} stroke="var(--line)" />
+      <text x="0" y={H + 14} fontSize="10" fill="var(--muted)">{dayLabel(days[0] || from)}</text>
+      <text x={W} y={H + 14} fontSize="10" fill="var(--muted)" textAnchor="end">{dayLabel(days[days.length - 1] || from)}</text>
+      <text x={W} y="10" fontSize="10" fill="var(--muted)" textAnchor="end">peak {rs(max)}</text>
+    </svg>
+  );
+}
+
+function InsightsScreen({ ym, setYm, tick }) {
+  const rep = useLoad(() => api('/reports/month?ym=' + ym), [ym, tick]);
+  const lst = useLoad(() => api('/expenses?ym=' + ym), [ym, tick]);
+  const r = rep.data;
+  const cats = r ? r.categories.filter((c) => Number(c.amount) > 0) : [];
+  const total = cats.reduce((s, c) => s + Number(c.amount), 0);
+  const top = cats.slice(0, 6).map((c, i) => ({ name: c.name, value: Number(c.amount), color: PALETTE[i % PALETTE.length], trend: c.trend, change: Number(c.change) }));
+  const rest = cats.slice(6).reduce((s, c) => s + Number(c.amount), 0);
+  if (rest > 0) top.push({ name: 'Other', value: rest, color: '#9ca3af', trend: 'same', change: 0 });
+  return (
+    <div>
+      <CycleBar ym={ym} setYm={setYm} />
+      <div className="cols"><div className="col">
+      <div className="sec" style={{ paddingTop: 4 }}><h2>Where it went</h2><small>{r ? cycleLabel(ym) : ''}</small></div>
+      <div className="card fade">
+        {!r ? <div className="skel" /> : total === 0 ? <div className="empty"><div>📊</div>No spending in this cycle yet</div> : (
+          <div className="donutwrap">
+            <Donut parts={top} total={total} />
+            <div className="legend">
+              {top.map((p) => (
+                <div key={p.name}><i style={{ background: p.color }} /><span>{p.name}</span>
+                  <b className="num">{Math.round((p.value / total) * 100)}%</b></div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="sec"><h2>Day by day</h2><small>{r ? rs(r.spending) + ' total' : ''}</small></div>
+      <div className="card bars">{lst.data ? <DailyBars list={lst.data} from={cycleStart(ym)} to={cycleEnd(ym)} /> : <div className="skel" />}</div>
+
+      </div><div className="col">
+      <div className="sec"><h2>Categories</h2><small>vs last cycle</small></div>
+      <div className="card">
+        {cats.length === 0 && <div className="empty">Nothing yet</div>}
+        {cats.map((c) => (
+          <div className="mrow" key={c.categoryId}>
+            <div className="emo">{catIcon(c.name)}</div>
+            <div className="row-t"><b>{c.name}</b>
+              <small>{c.trend === 'new' ? 'New this cycle' : c.trend === 'same' ? 'Same as last cycle' : (Number(c.change) > 0 ? '+' : '') + rs(c.change) + ' vs last'}</small></div>
+            <div className="amt num">{rs(c.amount)}{c.trend === 'up' && <span className="trend up">▲</span>}{c.trend === 'down' && <span className="trend down">▼</span>}</div>
+          </div>
+        ))}
+      </div>
+
+      {r && r.topExpenses.length > 0 && <>
+        <div className="sec"><h2>Biggest expenses</h2></div>
+        <div className="card">
+          {r.topExpenses.slice(0, 5).map((e) => (
+            <div className="mrow" key={e.id}>
+              <div className="emo">{catIcon(e.categoryName)}</div>
+              <div className="row-t"><b>{e.description}</b><small>{dayLabel(e.date)} · {e.potName}</small></div>
+              <div className="amt num">{rs(e.amount)}</div>
+            </div>
+          ))}
+        </div>
+      </>}
+      </div></div>
+    </div>
+  );
+}
+
+function MoreScreen({ ym, setYm, tick, openSheet, bump, isDark, toggleTheme }) {
+  const toast = useToast();
+  const inc = useLoad(() => api('/income?ym=' + ym), [ym, tick]);
+  const sav = useLoad(() => api('/savings?ym=' + ym), [ym, tick]);
+  async function delInc(i) { try { await api('/income/' + i.id, { method: 'DELETE' }); bump(); } catch (e) { toast(e.message, true); } }
+  async function delSav(s) { try { await api('/savings/' + s.id, { method: 'DELETE' }); bump(); } catch (e) { toast(e.message, true); } }
+  return (
+    <div>
+      <CycleBar ym={ym} setYm={setYm} />
+      <div className="cols"><div className="col">
+      <div className="sec" style={{ paddingTop: 4 }}><h2>Income</h2><button className="act" onClick={() => openSheet({ kind: 'income' })}>+ Add</button></div>
+      <div className="card">
+        {inc.data && inc.data.length === 0 && <div className="empty">No income recorded in this cycle</div>}
+        {(inc.data || []).map((i) => (
+          <SwipeRow key={i.id} onTap={() => {}} onDelete={() => delInc(i)}>
+            <div className="emo">💰</div>
+            <div className="row-t"><b>{i.source || (i.type === 'SALARY' ? 'Salary' : 'Other')}</b><small>{dayLabel(i.date)} · {i.type === 'SALARY' ? 'Salary' : 'Other'}</small></div>
+            <div className="amt num pos">+ {rs(i.amount)}</div>
+          </SwipeRow>
+        ))}
+      </div>
+
+      <div className="sec"><h2>Savings</h2><button className="act" onClick={() => openSheet({ kind: 'saving' })}>+ Add</button></div>
+      <div className="card">
+        {sav.data && sav.data.length === 0 && <div className="empty">Nothing saved in this cycle</div>}
+        {(sav.data || []).map((s) => (
+          <SwipeRow key={s.id} onTap={() => {}} onDelete={() => delSav(s)}>
+            <div className="emo">🐷</div>
+            <div className="row-t"><b>{s.note || 'Savings'}</b><small>Savings</small></div>
+            <div className="amt num">{rs(s.amount)}</div>
+          </SwipeRow>
+        ))}
+      </div>
+
+      </div><div className="col">
+      <div className="sec" style={{ paddingTop: 4 }}><h2>Settings</h2></div>
+      <div className="card">
+        <button className="mrow" onClick={toggleTheme}><span className="emo"><Icon name={isDark ? 'sun' : 'moon'} /></span><span className="row-t"><b>{isDark ? 'Light mode' : 'Dark mode'}</b><small>Switch the look</small></span></button>
+        <a className="mrow" href="/index.html" style={{ color: 'inherit', textDecoration: 'none' }}><span className="emo"><Icon name="out" /></span><span className="row-t"><b>Classic Wallet</b><small>Loans, year view, pots, categories, salary day, import</small></span></a>
+      </div>
+      <div className="empty" style={{ fontSize: 12 }}>Swipe a row left to delete it.</div>
+      </div></div>
+    </div>
+  );
+}
+
+/* ============================== app ============================== */
+const TABS = [['home', 'Home', 'home'], ['bills', 'Bills', 'bills'], ['insights', 'Insights', 'chart'], ['more', 'More', 'more']];
+
+function App() {
+  const [meta, setMeta] = useState(null);
+  const [startError, setStartError] = useState(null);
+  const [wake, setWake] = useState(0);
+  const [tab, setTab] = useState('home');
+  const [ym, setYm] = useState(thisMonth());
+  const [tick, setTick] = useState(0);
+  const [sheet, setSheet] = useState(null);
+  const [toastMsg, setToastMsg] = useState(null);
+  const [theme, setTheme] = useState(localStorage.getItem('wallet.theme'));
+  useEffect(() => { if (theme) document.documentElement.dataset.theme = theme; else delete document.documentElement.dataset.theme; }, [theme]);
+  const isDark = theme ? theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const toggleTheme = () => { const next = isDark ? 'light' : 'dark'; localStorage.setItem('wallet.theme', next); setTheme(next); };
+  useEffect(() => { currentYm = ym; }, [ym]);
+  const bump = useCallback(() => setTick((t) => t + 1), []);
+  const notify = useCallback((msg, err, action) => {
+    setToastMsg({ msg, err, action }); clearTimeout(window.__t);
+    window.__t = setTimeout(() => setToastMsg(null), action ? 6500 : 2400);
+  }, []);
+
+  useEffect(() => {
+    if (meta) return;
+    let live = true;
+    Promise.all([api('/pots'), api('/categories'), api('/settings')]).then(([pots, cats, st]) => {
+      if (!live) return;
+      CYCLE.day = st.cycleDay; setYm(thisMonth());
+      setMeta({ pots, cats });
+    }).catch((e) => { if (live) { setStartError(e.message); setTimeout(() => setWake((w) => w + 1), 4000); } });
+    return () => { live = false; };
+  }, [wake]);
+
+  if (!meta) return <div className="splash"><div><div style={{ fontSize: 44 }}>👛</div><h2>Wallet</h2><p>{startError ? <span className="neg">{startError}</span> : 'Opening your sheet…'}</p></div></div>;
+
+  const done = () => { setSheet(null); bump(); };
+  const common = { ym, setYm, tick, bump, openSheet: setSheet };
+  return (
+    <ToastCtx.Provider value={notify}>
+      <div className="shell">
+        <div className="top">
+          <div className="brand"><i>👛</i>Wallet</div>
+          <div className="desk-title">{({ home: 'Overview', bills: 'Fixed bills', insights: 'Insights', more: 'More' })[tab]}</div>
+          <button className="round" onClick={toggleTheme} aria-label="Switch light or dark mode"><Icon name={isDark ? 'sun' : 'moon'} size={19} /></button>
+        </div>
+        {tab === 'home' && <HomeScreen {...common} go={setTab} />}
+        {tab === 'bills' && <BillsScreen {...common} />}
+        {tab === 'insights' && <InsightsScreen {...common} />}
+        {tab === 'more' && <MoreScreen {...common} isDark={isDark} toggleTheme={toggleTheme} />}
+
+        <nav className="nav">
+          {TABS.slice(0, 2).map(([id, label, ico]) => <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}><Icon name={ico} />{label}</button>)}
+          <button className="plus" onClick={() => setSheet({ kind: 'expense' })} aria-label="Add expense"><Icon name="plus" size={28} /><span className="plus-l">Add expense</span></button>
+          {TABS.slice(2).map(([id, label, ico]) => <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}><Icon name={ico} />{label}</button>)}
+        </nav>
+
+        {sheet && sheet.kind === 'expense' && <ExpenseSheet meta={meta} initial={sheet.item} onDone={done} onClose={() => setSheet(null)} />}
+        {sheet && sheet.kind === 'income' && <IncomeSheet onDone={done} onClose={() => setSheet(null)} />}
+        {sheet && sheet.kind === 'saving' && <SavingSheet ym={ym} onDone={done} onClose={() => setSheet(null)} />}
+        {sheet && sheet.kind === 'bill' && <BillSheet ym={ym} bill={sheet.item} onDone={done} onClose={() => setSheet(null)} />}
+
+        {toastMsg && (
+          <div className={'toast' + (toastMsg.err ? ' err' : '')}>{toastMsg.msg}
+            {toastMsg.action && <button onClick={() => { const a = toastMsg.action; setToastMsg(null); a.fn(); }}>{toastMsg.action.label}</button>}
+          </div>
+        )}
+      </div>
+    </ToastCtx.Provider>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
